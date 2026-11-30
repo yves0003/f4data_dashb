@@ -60,6 +60,23 @@ export interface UserDataCopyStatus {
   missingCopy: boolean;
 }
 
+/**
+ * True when a stored copy record can be used to update or delete the copy: it is well formed and
+ * its folder is a direct child of the folder chosen when the copy was created. It deliberately does
+ * not depend on the dashboard's current name, so renaming a dashboard does not orphan its copy.
+ */
+export function isUsableUserCopyRecord(copy: unknown): copy is UserDataCopy {
+  if (!isRecord(copy)
+    || typeof copy.selectedRoot !== "string" || !copy.selectedRoot
+    || typeof copy.targetRoot !== "string" || !copy.targetRoot
+    || !Array.isArray(copy.files)) {
+    return false;
+  }
+  const targetRoot = path.resolve(copy.targetRoot);
+  return path.dirname(targetRoot) === path.resolve(copy.selectedRoot)
+    && !path.basename(targetRoot).includes(".partial-");
+}
+
 const userCopyHashCache = new WeakMap<UserDataCopy, Map<string, { signature: string; hash: string }>>();
 
 export function readLocalCopyOptions(
@@ -421,8 +438,10 @@ export class LocalCopyService {
         }
         throw error;
       }
-      if (fs.existsSync(backupRoot)) {
+      try {
         fs.rmSync(backupRoot, { recursive: true, force: true });
+      } catch {
+        // The new copy is already in place; a leftover backup (e.g. a locked file) must not fail it.
       }
       return {
         selectedRoot: resolvedSelectedRoot,

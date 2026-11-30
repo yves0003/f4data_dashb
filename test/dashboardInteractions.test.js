@@ -56,7 +56,7 @@ function createVscodeStub() {
   };
 }
 
-test("dashboard tree renders loading, empty, and error states and coalesces refreshes", async () => {
+test("dashboard tree waits natively for the first load, then shows welcome, error and progress", async () => {
   const vscode = createVscodeStub();
   const { DashboardTreeProvider } = withVscodeMock(
     vscode,
@@ -75,25 +75,56 @@ test("dashboard tree renders loading, empty, and error states and coalesces refr
       }
     }
   };
-  const provider = new DashboardTreeProvider(state, "en");
+  let progressRuns = 0;
+  const provider = new DashboardTreeProvider(state, "en", (task) => {
+    progressRuns++;
+    return task();
+  });
 
-  assert.equal(provider.getChildren()[0].contextValue, "f4datadashb.dashboardLoading");
+  // Before the first load: a pending promise (VS Code shows its progress bar, not the welcome view).
+  let firstChildrenSettled = false;
+  const firstChildren = provider.getChildren();
+  assert.ok(firstChildren instanceof Promise);
+  firstChildren.then(() => { firstChildrenSettled = true; });
+  assert.deepEqual(provider.getItems(), []);
+
   const firstRefresh = provider.refresh();
   const secondRefresh = provider.refresh();
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(updates, 1);
-  assert.equal(provider.getChildren()[0].contextValue, "f4datadashb.dashboardLoading");
+  assert.equal(progressRuns, 1, "coalesced refreshes share one progress indicator");
+  assert.equal(firstChildrenSettled, false);
   releaseUpdate();
   await Promise.all([firstRefresh, secondRefresh]);
 
-  const empty = provider.getChildren()[0];
-  assert.equal(empty.contextValue, "f4datadashb.dashboardEmpty");
-  assert.equal(empty.command.command, "f4datadashb.importDashboard");
+  // Empty list: no items, so VS Code shows the welcome view with its create/import buttons.
+  assert.deepEqual(await firstChildren, []);
+  assert.deepEqual(provider.getChildren(), []);
 
   state.update = async () => { throw new Error("state unavailable"); };
   await assert.rejects(provider.refresh(), /state unavailable/);
   const failed = provider.getChildren()[0];
   assert.equal(failed.contextValue, "f4datadashb.dashboardLoadError");
   assert.equal(failed.command.command, "f4datadashb.refreshDashboards");
+  assert.equal(progressRuns, 2);
+  provider.dispose();
+});
+
+test("a failed first load still resolves the pending tree request with the error row", async () => {
+  const vscode = createVscodeStub();
+  const { DashboardTreeProvider } = withVscodeMock(
+    vscode,
+    () => require("../out/dashboardTree")
+  );
+  const state = {
+    get: (_key, fallback) => fallback,
+    update: async () => { throw new Error("state unavailable"); }
+  };
+  const provider = new DashboardTreeProvider(state, "en");
+  const pending = provider.getChildren();
+  await assert.rejects(provider.refresh(), /state unavailable/);
+  const items = await pending;
+  assert.equal(items[0].contextValue, "f4datadashb.dashboardLoadError");
   provider.dispose();
 });
 
@@ -195,6 +226,7 @@ test("activation registers open command before the view and refreshes on first v
   class DashboardTreeProvider {
     constructor() {}
     getChildren() { return []; }
+    getItems() { return []; }
     setSelectedDashboard() {}
     refresh() {
       refreshCount++;
@@ -316,6 +348,15 @@ test("activation registers open command before the view and refreshes on first v
     assert.equal(refreshCount, 1);
     visibilityListeners[0]({ visible: true });
     assert.equal(refreshCount, 2);
+    assert.equal(visibilityListeners.length, 3, "dashboards, favorites and documents views are watched");
+    visibilityListeners[1]({ visible: true });
+    visibilityListeners[2]({ visible: true });
+    assert.equal(refreshCount, 2, "views shown together by opening the container reload once");
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    visibilityListeners[1]({ visible: false });
+    assert.equal(refreshCount, 2, "hiding a view does not reload");
+    visibilityListeners[1]({ visible: true });
+    assert.equal(refreshCount, 3, "showing only the favorites view reloads the list");
     const selected = new TreeItem();
     selected.dashboard = { path: "/dashboard" };
     selectionListeners[0]({ selection: [selected] });

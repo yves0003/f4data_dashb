@@ -14,7 +14,7 @@ function createDashboard(root, name = "Dashboard") {
   return dashboardPath;
 }
 
-test("keeps unavailable dashboard paths and removes only invalid dashboards", () => {
+test("keeps unavailable dashboard paths and removes only invalid dashboards", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4data-dashboard-availability-"));
   const validPath = createDashboard(root);
   const invalidPath = path.join(root, "invalid");
@@ -22,7 +22,7 @@ test("keeps unavailable dashboard paths and removes only invalid dashboards", ()
   const unavailablePath = path.join(root, "temporarily-unavailable");
 
   try {
-    const result = readStoredDashboards([validPath, invalidPath, unavailablePath]);
+    const result = await readStoredDashboards([validPath, invalidPath, unavailablePath]);
 
     assert.deepEqual(result.dashboards.map((dashboard) => dashboard.path), [validPath]);
     assert.deepEqual(result.retainedPaths, [validPath, unavailablePath]);
@@ -33,13 +33,13 @@ test("keeps unavailable dashboard paths and removes only invalid dashboards", ()
   }
 });
 
-test("treats a malformed package manifest as invalid rather than unavailable", () => {
+test("treats a malformed package manifest as invalid rather than unavailable", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4data-dashboard-package-"));
   const dashboardPath = createDashboard(root);
   fs.writeFileSync(path.join(dashboardPath, "package.json"), "{");
 
   try {
-    const result = readStoredDashboards([dashboardPath]);
+    const result = await readStoredDashboards([dashboardPath]);
 
     assert.deepEqual(result.retainedPaths, []);
     assert.equal(result.invalidCount, 1);

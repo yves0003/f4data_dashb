@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Local data copy management
+
+- Add **Manage Local Data Copy…** to the dashboard context menu: change the copy's location, recreate it, unlink it without deleting files, or delete it.
+- Unlinking only clears the stored setting, so it works even when the copy folder is locked, offline, or its stored settings are damaged; the old folder can be revealed in Finder / Explorer.
+- When deleting a copy fails, offer to unlink it anyway instead of leaving the dashboard stuck on the copy.
+- Stop rejecting a copy because its dashboard was renamed: a stored copy is now valid when its folder is a direct child of the folder chosen at creation, independent of the dashboard name.
+- Open a dashboard whose stored copy settings are damaged as if the copy were missing (recreate or use original data) instead of failing.
+- Do not fail an otherwise successful copy update when the previous copy's backup folder cannot be removed.
+
+### Dashboard list loading
+
+- Read stored dashboard folders asynchronously and in parallel, with a 5-second limit per folder, so a slow or disconnected network share no longer freezes the extension or hides the other dashboards; a folder that does not answer in time is shown as temporarily unavailable and retried.
+- Reuse a read still blocked on the same folder instead of starting another one.
+- Make the refresh button, showing the view, importing and removing always start a new load that supersedes one still in progress; results of a superseded load are discarded.
+- Compute local-copy indicators in the background after the list is shown.
+- Reload the list when any of the Dashboards, Favorites or Documents views becomes visible, not only Dashboards; views shown together by opening the sidebar trigger a single reload.
+- Remove a stored dashboard only after it is found invalid on at least 3 checks over at least 2 minutes; until then it is kept and shown as temporarily unavailable.
+- Stop scheduling retries when a load finishes after the view is disposed.
+- Use VS Code's native progress bar on the dashboard view while the list loads, instead of a "Loading…" row; dashboards already shown stay visible during a reload.
+- Show the declared welcome view (create / import buttons) when no dashboard has been added; it was never displayed because the view always contained a status row.
+
+### Dashboard HTML entry
+
+- Add an optional `htmlEntry` manifest property naming the HTML file to load, relative to `vue/` (default `index.html`).
+- Fall back to `vue/index.html` with a warning when `htmlEntry` is invalid, outside `vue/`, or missing; report the entry and any problem in **Diagnose Dashboard**.
+- Resolve relative `src`/`href` paths from the entry file's own folder.
+
 ### Dashboard list activation
 
 - Refresh the dashboard list whenever its view becomes visible, so dashboards are reloaded when the user returns to the extension after VS Code startup.

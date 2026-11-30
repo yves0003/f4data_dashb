@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { DashboardInfo, findDashboards, normalizePath, readDashboard } from "./dashboardService";
+import {
+  DashboardInfo,
+  findDashboards,
+  normalizePath,
+  readDashboard,
+  resolveDashboardEntry
+} from "./dashboardService";
 import {
   DashboardFavoritesTreeProvider,
   DashboardDocumentsTreeProvider,
@@ -10,13 +16,14 @@ import {
   DashboardTreeItem,
   DashboardTreeProvider
 } from "./dashboardTree";
-import { DashboardWebviewManager } from "./dashboardWebview";
+import { DashboardWebviewManager, describeEntryIssue } from "./dashboardWebview";
 import { DataFile, DataFilesOverride, DuckDbService, resolveDashboardDataFiles } from "./duckdbService";
 import { translate } from "./i18n";
 import { extendMarkdownIt } from "./markdownPlugins";
 import {
   inspectUserDataCopy,
   isNetworkPath,
+  isUsableUserCopyRecord,
   LocalCopyService,
   readLocalCopyOptions,
   sanitizeDirectoryName,
@@ -24,11 +31,17 @@ import {
 } from "./localCopyService";
 
 let activeDuckDbService: DuckDbService | undefined;
+/** Views shown together (opening the container) trigger a single list reload within this window. */
+const VIEW_VISIBILITY_REFRESH_WINDOW_MS = 500;
 
 export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: typeof extendMarkdownIt } {
   const language = vscode.env.language;
   const t = (key: Parameters<typeof translate>[1], ...values: string[]) => translate(language, key, ...values);
-  const tree = new DashboardTreeProvider(context.globalState, language);
+  const tree = new DashboardTreeProvider(
+    context.globalState,
+    language,
+    (task) => vscode.window.withProgress({ location: { viewId: "f4datadashb.dashboards" } }, task)
+  );
   const duckDb = new DuckDbService();
   activeDuckDbService = duckDb;
   const localCopies = new LocalCopyService();
@@ -128,9 +141,11 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
     });
   };
   const refreshCopyIndicators = async (): Promise<void> => {
-    const items = tree.getChildren().filter((item): item is DashboardTreeItem => item instanceof DashboardTreeItem);
+    const items = tree.getItems().filter((item): item is DashboardTreeItem => item instanceof DashboardTreeItem);
     const sourceDirectories = new Set<string>();
     for (const item of items) {
+      // Copy checks read data files synchronously; yield between dashboards so the view stays responsive.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       tree.setCopyState(item.dashboard.path, await getDashboardCopyState(item.dashboard));
       try {
         for (const file of resolveDashboardDataFiles(item.dashboard.path)) {
@@ -139,9 +154,11 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
       } catch {
         // The configured local copy may still be usable while its source is offline.
       }
-      const copy = readUserCopies()[copyKey(item.dashboard.path)];
-      for (const file of copy?.files ?? []) {
-        sourceDirectories.add(path.dirname(file.copyPath));
+      const copy: unknown = readUserCopies()[copyKey(item.dashboard.path)];
+      for (const file of isUsableUserCopyRecord(copy) ? copy.files : []) {
+        if (typeof file?.copyPath === "string") {
+          sourceDirectories.add(path.dirname(file.copyPath));
+        }
       }
     }
     for (const subscription of copyStatusSubscriptions) {
@@ -171,9 +188,29 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
       watcher.onDidDelete(scheduleCopyStatusRefresh)
     ]);
   };
-  const refreshDashboardTree = async () => {
-    const result = await tree.refresh();
-    await refreshCopyIndicators();
+  // Copy indicators can be slow (they inspect each dashboard's data files), so they are computed in
+  // the background after the list is shown; overlapping requests are merged into one extra pass.
+  let copyIndicatorsRun: Promise<void> | undefined;
+  let copyIndicatorsQueued = false;
+  const scheduleCopyIndicators = (): void => {
+    if (copyIndicatorsRun) {
+      copyIndicatorsQueued = true;
+      return;
+    }
+    copyIndicatorsRun = (async () => {
+      do {
+        copyIndicatorsQueued = false;
+        await refreshCopyIndicators();
+      } while (copyIndicatorsQueued);
+    })().catch((error: unknown) => {
+      void vscode.window.showErrorMessage(t("localCopyUpdateFailed", errorMessage(error)));
+    }).finally(() => {
+      copyIndicatorsRun = undefined;
+    });
+  };
+  const refreshDashboardTree = async (options: { force?: boolean } = {}) => {
+    const result = await tree.refresh(options);
+    scheduleCopyIndicators();
     return result;
   };
   context.subscriptions.push(duckDb.onDidChangeSessions(() => {
@@ -214,7 +251,13 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
           } catch {
             sourceFiles = undefined;
           }
-          const copyStatus = inspectUserDataCopy(configuredCopy, sourceFiles ?? []);
+          let copyStatus: ReturnType<typeof inspectUserDataCopy>;
+          try {
+            copyStatus = inspectUserDataCopy(configuredCopy, sourceFiles ?? []);
+          } catch {
+            // A damaged copy record is handled like a missing copy, so the dashboard can still open.
+            copyStatus = { missingCopy: true, sourceChanged: false, copyChanged: false };
+          }
           if (copyStatus.missingCopy) {
             const recreate = t("recreateLocalCopy");
             const useSource = t("useDashboardData");
@@ -229,9 +272,8 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
                 return;
               }
               try {
-                if (path.resolve(configuredCopy.targetRoot) !==
-                  dashboardCopyTarget(current, configuredCopy.selectedRoot)) {
-                  throw new Error(t("localCopyPathMissing"));
+                if (!isUsableUserCopyRecord(configuredCopy)) {
+                  throw new Error(t("localCopyRecordInvalid"));
                 }
                 const replacement = await runUserDataCopy(
                   sourceFiles,
@@ -293,7 +335,7 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
     "f4datadashb.refreshDashboards",
     async () => {
       try {
-        await refreshDashboardTree();
+        await refreshDashboardTree({ force: true });
       } catch (error) {
         void vscode.window.showErrorMessage(t("importFailed", errorMessage(error)));
       }
@@ -308,7 +350,7 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
         void vscode.window.showErrorMessage(t("importFailed", errorMessage(error)));
         return;
       }
-      const dashboards = tree.getChildren()
+      const dashboards = tree.getItems()
         .filter((item): item is DashboardTreeItem => item instanceof DashboardTreeItem);
       if (dashboards.length === 0) {
         void vscode.window.showInformationMessage(t("noDashboardsToDiagnose"));
@@ -328,7 +370,15 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
       try {
         const result = await duckDb.diagnoseSchema(selected.dashboard.path);
         diagnosticsOutput.clear();
+        const entry = resolveDashboardEntry(selected.dashboard.path);
         diagnosticsOutput.appendLine(`${t("diagnosticsTitle")}: ${selected.dashboard.displayName}`);
+        diagnosticsOutput.appendLine(t(
+          "diagnosticsEntry",
+          entry.entryPath ? path.relative(selected.dashboard.path, entry.entryPath) : "—"
+        ));
+        if (entry.issue) {
+          diagnosticsOutput.appendLine(`  ${describeEntryIssue(language, entry)}`);
+        }
         diagnosticsOutput.appendLine(t("diagnosticsFiles", result.files.join(", ") || "—"));
         diagnosticsOutput.appendLine("");
         diagnosticsOutput.appendLine(t("diagnosticsAvailableSchema"));
@@ -343,7 +393,8 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
         }
         diagnosticsOutput.appendLine("");
 
-        const issueCount = result.datasets.filter((dataset) => dataset.error).length
+        const issueCount = (entry.issue ? 1 : 0)
+          + result.datasets.filter((dataset) => dataset.error).length
           + result.checks.filter((check) =>
             check.status === "missing-dataset" || check.status === "missing-columns"
           ).length;
@@ -391,6 +442,212 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
       }
     }
   ));
+  /** Shows a message with a button that opens `folder` in Finder / Explorer, when it still exists. */
+  const showWithRevealFolder = async (
+    severity: "info" | "warning",
+    message: string,
+    folder: string | undefined
+  ): Promise<void> => {
+    const reveal = t("revealCopyFolder");
+    const actions = folder && fs.existsSync(folder) ? [reveal] : [];
+    const action = severity === "warning"
+      ? await vscode.window.showWarningMessage(message, ...actions)
+      : await vscode.window.showInformationMessage(message, ...actions);
+    if (action === reveal && folder) {
+      await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(folder));
+    }
+  };
+  const storedCopyFolder = (copy: unknown): string | undefined =>
+    typeof copy === "object" && copy !== null && "targetRoot" in copy && typeof copy.targetRoot === "string"
+      ? path.resolve(copy.targetRoot)
+      : undefined;
+  /**
+   * Stops using the local copy without touching its files. It only clears the stored setting, so it
+   * works whatever state the copy folder is in (locked, damaged, offline, renamed dashboard).
+   */
+  const unlinkUserCopy = async (dashboard: DashboardInfo, previous: unknown): Promise<void> => {
+    await saveUserCopy(dashboard.path, undefined);
+    await webviews.updateDataCopy(dashboard.path, undefined, true);
+    await refreshDashboardTree();
+    const folder = storedCopyFolder(previous);
+    void showWithRevealFolder("info", t("localCopyUnlinked", dashboard.displayName, folder ?? "—"), folder);
+  };
+  /** Asks for a folder and creates a new copy there; returns undefined when cancelled. */
+  const createCopyInChosenFolder = async (
+    dashboard: DashboardInfo,
+    configuredCopy: unknown
+  ): Promise<UserDataCopy | undefined> => {
+    const files = resolveDashboardDataFiles(dashboard.path);
+    if (files.length === 0) {
+      void vscode.window.showErrorMessage(t("localCopyNoSourceFiles"));
+      return undefined;
+    }
+    const locations = await vscode.window.showOpenDialog({
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      openLabel: t("chooseLocalCopyFolder"),
+      title: t("chooseLocalCopyFolder")
+    });
+    if (!locations?.length) {
+      return undefined;
+    }
+    let networkDestination = false;
+    try {
+      networkDestination = await isNetworkPath(locations[0].fsPath);
+    } catch {
+      networkDestination = true;
+    }
+    if (networkDestination) {
+      const continueAction = t("continueCopy");
+      const action = await vscode.window.showWarningMessage(
+        t("localDataCopyNetworkWarning"),
+        continueAction,
+        t("cancel")
+      );
+      if (action !== continueAction) {
+        return undefined;
+      }
+    }
+
+    const targetRoot = dashboardCopyTarget(dashboard, locations[0].fsPath);
+    if (fs.existsSync(targetRoot) && storedCopyFolder(configuredCopy) !== path.resolve(targetRoot)) {
+      const replaceAction = t("replaceFile");
+      const action = await vscode.window.showWarningMessage(
+        t("localCopyExistingTarget"),
+        { modal: true },
+        replaceAction,
+        t("cancel")
+      );
+      if (action !== replaceAction) {
+        return undefined;
+      }
+    }
+
+    const copy = await runUserDataCopy(files, locations[0].fsPath, targetRoot);
+    if (!copy) {
+      void vscode.window.showInformationMessage(t("copyCancelled"));
+      return undefined;
+    }
+    await saveUserCopy(dashboard.path, copy);
+    await webviews.updateDataCopy(dashboard.path, dataFilesOverride(copy));
+    await refreshDashboardTree();
+    return copy;
+  };
+  /** Copies the data again into the copy's current folder. */
+  const recreateUserCopy = async (
+    dashboard: DashboardInfo,
+    configuredCopy: UserDataCopy,
+    confirmIfEdited: boolean
+  ): Promise<UserDataCopy | undefined> => {
+    const files = resolveDashboardDataFiles(dashboard.path);
+    if (files.length === 0) {
+      void vscode.window.showErrorMessage(t("localCopyNoSourceFiles"));
+      return undefined;
+    }
+    if (confirmIfEdited) {
+      let copyChanged = false;
+      try {
+        copyChanged = inspectUserDataCopy(configuredCopy, files).copyChanged;
+      } catch {
+        // A copy that cannot even be inspected is replaced without asking about local edits.
+      }
+      if (copyChanged) {
+        const continueAction = t("continueCopy");
+        const action = await vscode.window.showWarningMessage(
+          t("localCopyOverwriteEdited"),
+          { modal: true },
+          continueAction,
+          t("cancel")
+        );
+        if (action !== continueAction) {
+          return undefined;
+        }
+      }
+    }
+    const copy = await runUserDataCopy(files, configuredCopy.selectedRoot, configuredCopy.targetRoot);
+    if (!copy) {
+      void vscode.window.showInformationMessage(t("copyCancelled"));
+      return undefined;
+    }
+    await saveUserCopy(dashboard.path, copy);
+    await webviews.updateDataCopy(dashboard.path, dataFilesOverride(copy));
+    await refreshDashboardTree();
+    return copy;
+  };
+  /** Deletes the copy folder, then clears the setting; on failure, offers to unlink instead. */
+  const deleteUserCopy = async (dashboard: DashboardInfo, configuredCopy: unknown): Promise<void> => {
+    const removeAction = t("removeAction");
+    const action = await vscode.window.showWarningMessage(
+      t("removeCopyConfirmation", dashboard.displayName),
+      { modal: true },
+      removeAction,
+      t("cancel")
+    );
+    if (action !== removeAction) {
+      return;
+    }
+    try {
+      if (!isUsableUserCopyRecord(configuredCopy)) {
+        throw new Error(t("localCopyRecordInvalid"));
+      }
+      await webviews.updateDataCopy(dashboard.path, undefined, true);
+      if (fs.existsSync(configuredCopy.targetRoot)) {
+        localCopies.deleteUserCopy(configuredCopy.targetRoot, configuredCopy.selectedRoot);
+      }
+      await saveUserCopy(dashboard.path, undefined);
+      await refreshDashboardTree();
+      void vscode.window.showInformationMessage(t("localCopyDeleted", dashboard.displayName));
+    } catch (error) {
+      const folder = storedCopyFolder(configuredCopy);
+      const unlinkAction = t("unlinkAnyway");
+      const choice = await vscode.window.showWarningMessage(
+        t("localCopyDeleteFailedQuestion", dashboard.displayName, errorMessage(error), folder ?? "—"),
+        { modal: true },
+        unlinkAction
+      );
+      if (choice === unlinkAction) {
+        await unlinkUserCopy(dashboard, configuredCopy);
+      }
+    }
+  };
+  /** Creates a copy in a new folder, then offers to delete the previous one. */
+  const changeUserCopyLocation = async (dashboard: DashboardInfo, previous: unknown): Promise<void> => {
+    const copy = await createCopyInChosenFolder(dashboard, previous);
+    if (!copy) {
+      return;
+    }
+    void vscode.window.showInformationMessage(t("localCopyMoved", dashboard.displayName, copy.targetRoot));
+    const previousFolder = storedCopyFolder(previous);
+    if (!previousFolder || previousFolder === path.resolve(copy.targetRoot) || !fs.existsSync(previousFolder)) {
+      return;
+    }
+    if (!isUsableUserCopyRecord(previous)) {
+      // Without a trustworthy record, never delete automatically: let the user check the folder.
+      void showWithRevealFolder(
+        "warning",
+        t("oldCopyDeleteFailed", t("localCopyRecordInvalid"), previousFolder),
+        previousFolder
+      );
+      return;
+    }
+    const deleteAction = t("deleteAction");
+    const choice = await vscode.window.showWarningMessage(
+      t("deleteOldCopyQuestion", previousFolder),
+      { modal: true },
+      deleteAction,
+      t("keepAction")
+    );
+    if (choice !== deleteAction) {
+      return;
+    }
+    try {
+      localCopies.deleteUserCopy(previous.targetRoot, previous.selectedRoot);
+    } catch (error) {
+      void showWithRevealFolder("warning", t("oldCopyDeleteFailed", errorMessage(error), previousFolder), previousFolder);
+    }
+  };
+
   context.subscriptions.push(vscode.commands.registerCommand(
     "f4datadashb.copyDashboardData",
     async (item?: DashboardTreeItem) => {
@@ -399,73 +656,14 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
         return;
       }
       try {
-        const files = resolveDashboardDataFiles(dashboard.path);
-        if (files.length === 0) {
-          return;
-        }
-        const locations = await vscode.window.showOpenDialog({
-          canSelectFiles: false,
-          canSelectFolders: true,
-          canSelectMany: false,
-          openLabel: t("chooseLocalCopyFolder"),
-          title: t("chooseLocalCopyFolder")
-        });
-        if (!locations?.length) {
-          return;
-        }
-        let networkDestination = false;
-        try {
-          networkDestination = await isNetworkPath(locations[0].fsPath);
-        } catch {
-          const continueAction = t("continueCopy");
-          const action = await vscode.window.showWarningMessage(
-            t("localDataCopyNetworkWarning"),
-            continueAction,
-            t("cancel")
-          );
-          if (action !== continueAction) {
-            return;
-          }
-        }
-        if (networkDestination) {
-          const continueAction = t("continueCopy");
-          const action = await vscode.window.showWarningMessage(
-            t("localDataCopyNetworkWarning"),
-            continueAction,
-            t("cancel")
-          );
-          if (action !== continueAction) {
-            return;
-          }
-        }
-
-        const targetRoot = dashboardCopyTarget(dashboard, locations[0].fsPath);
         const configuredCopy = readUserCopies()[copyKey(dashboard.path)];
-        if (fs.existsSync(targetRoot) && configuredCopy?.targetRoot !== path.resolve(targetRoot)) {
-          const replaceAction = t("replaceFile");
-          const action = await vscode.window.showWarningMessage(
-            t("localCopyExistingTarget"),
-            { modal: true },
-            replaceAction,
-            t("cancel")
-          );
-          if (action !== replaceAction) {
-            return;
-          }
+        const copy = await createCopyInChosenFolder(dashboard, configuredCopy);
+        if (copy) {
+          void vscode.window.showInformationMessage(t(
+            configuredCopy ? "localCopyUpdated" : "localCopyCreated",
+            dashboard.displayName
+          ));
         }
-
-        const copy = await runUserDataCopy(files, locations[0].fsPath, targetRoot);
-        if (!copy) {
-          void vscode.window.showInformationMessage(t("copyCancelled"));
-          return;
-        }
-        await saveUserCopy(dashboard.path, copy);
-        await webviews.updateDataCopy(dashboard.path, dataFilesOverride(copy));
-        await refreshDashboardTree();
-        void vscode.window.showInformationMessage(t(
-          configuredCopy ? "localCopyUpdated" : "localCopyCreated",
-          dashboard.displayName
-        ));
       } catch (error) {
         void vscode.window.showErrorMessage(t("localCopyUpdateFailed", errorMessage(error)));
       }
@@ -475,46 +673,17 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
     "f4datadashb.updateDashboardDataCopy",
     async (item?: DashboardTreeItem) => {
       const dashboard = item?.dashboard;
-      const configuredCopy = dashboard ? readUserCopies()[copyKey(dashboard.path)] : undefined;
+      const configuredCopy: unknown = dashboard ? readUserCopies()[copyKey(dashboard.path)] : undefined;
       if (!dashboard || !configuredCopy) {
         return;
       }
       try {
-        if (path.resolve(configuredCopy.targetRoot) !==
-          dashboardCopyTarget(dashboard, configuredCopy.selectedRoot)) {
-          throw new Error(t("localCopyPathMissing"));
+        if (!isUsableUserCopyRecord(configuredCopy)) {
+          throw new Error(t("localCopyRecordInvalid"));
         }
-        const files = resolveDashboardDataFiles(dashboard.path);
-        if (files.length === 0) {
-          void vscode.window.showErrorMessage(t("localCopyPathMissing"));
-          return;
+        if (await recreateUserCopy(dashboard, configuredCopy, true)) {
+          void vscode.window.showInformationMessage(t("localCopyUpdated", dashboard.displayName));
         }
-        const status = inspectUserDataCopy(configuredCopy, files);
-        if (status.copyChanged) {
-          const continueAction = t("continueCopy");
-          const action = await vscode.window.showWarningMessage(
-            t("localCopyOverwriteEdited"),
-            { modal: true },
-            continueAction,
-            t("cancel")
-          );
-          if (action !== continueAction) {
-            return;
-          }
-        }
-        const copy = await runUserDataCopy(
-          files,
-          configuredCopy.selectedRoot,
-          configuredCopy.targetRoot
-        );
-        if (!copy) {
-          void vscode.window.showInformationMessage(t("copyCancelled"));
-          return;
-        }
-        await saveUserCopy(dashboard.path, copy);
-        await webviews.updateDataCopy(dashboard.path, dataFilesOverride(copy));
-        await refreshDashboardTree();
-        void vscode.window.showInformationMessage(t("localCopyUpdated", dashboard.displayName));
       } catch (error) {
         void vscode.window.showErrorMessage(t("localCopyUpdateFailed", errorMessage(error)));
       }
@@ -524,45 +693,73 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
     "f4datadashb.removeDashboardDataCopy",
     async (item?: DashboardTreeItem) => {
       const dashboard = item?.dashboard;
-      const configuredCopy = dashboard ? readUserCopies()[copyKey(dashboard.path)] : undefined;
+      const configuredCopy: unknown = dashboard ? readUserCopies()[copyKey(dashboard.path)] : undefined;
       if (!dashboard || !configuredCopy) {
         return;
       }
-      const removeAction = t("removeAction");
-      const action = await vscode.window.showWarningMessage(
-        t("removeCopyConfirmation", dashboard.displayName),
-        { modal: true },
-        removeAction,
-        t("cancel")
-      );
-      if (action !== removeAction) {
+      await deleteUserCopy(dashboard, configuredCopy);
+    }
+  ));
+  context.subscriptions.push(vscode.commands.registerCommand(
+    "f4datadashb.manageDashboardDataCopy",
+    async (item?: DashboardTreeItem) => {
+      const dashboard = item?.dashboard;
+      const configuredCopy: unknown = dashboard ? readUserCopies()[copyKey(dashboard.path)] : undefined;
+      if (!dashboard || !configuredCopy) {
+        return;
+      }
+      type ManageAction = "change" | "recreate" | "unlink" | "remove";
+      const usable = isUsableUserCopyRecord(configuredCopy);
+      const choices: Array<vscode.QuickPickItem & { action: ManageAction }> = [
+        {
+          action: "change",
+          label: `$(folder-opened) ${t("manageCopyChangeLocation")}`,
+          detail: t("manageCopyChangeLocationDetail")
+        },
+        ...(usable ? [{
+          action: "recreate" as const,
+          label: `$(refresh) ${t("manageCopyRecreate")}`,
+          detail: t("manageCopyRecreateDetail")
+        }] : []),
+        {
+          action: "unlink",
+          label: `$(debug-disconnect) ${t("manageCopyUnlink")}`,
+          detail: t("manageCopyUnlinkDetail")
+        },
+        {
+          action: "remove",
+          label: `$(trash) ${t("manageCopyRemove")}`,
+          detail: t("manageCopyRemoveDetail")
+        }
+      ];
+      const selected = await vscode.window.showQuickPick(choices, {
+        placeHolder: t(
+          "manageCopyPlaceholder",
+          dashboard.displayName,
+          storedCopyFolder(configuredCopy) ?? t("localCopyRecordInvalid")
+        )
+      });
+      if (!selected) {
         return;
       }
       try {
-        if (path.resolve(configuredCopy.targetRoot) !==
-          dashboardCopyTarget(dashboard, configuredCopy.selectedRoot)) {
-          throw new Error(t("localCopyPathMissing"));
+        if (selected.action === "change") {
+          await changeUserCopyLocation(dashboard, configuredCopy);
+        } else if (selected.action === "recreate" && isUsableUserCopyRecord(configuredCopy)) {
+          if (await recreateUserCopy(dashboard, configuredCopy, false)) {
+            void vscode.window.showInformationMessage(t("localCopyUpdated", dashboard.displayName));
+          }
+        } else if (selected.action === "unlink") {
+          await unlinkUserCopy(dashboard, configuredCopy);
+        } else if (selected.action === "remove") {
+          await deleteUserCopy(dashboard, configuredCopy);
         }
-        await webviews.updateDataCopy(dashboard.path, undefined, true);
-        if (fs.existsSync(configuredCopy.targetRoot)) {
-          localCopies.deleteUserCopy(configuredCopy.targetRoot, configuredCopy.selectedRoot);
-        }
-        await saveUserCopy(dashboard.path, undefined);
-        await refreshDashboardTree();
-        void vscode.window.showInformationMessage(t("localCopyDeleted", dashboard.displayName));
       } catch (error) {
         void vscode.window.showErrorMessage(t("localCopyUpdateFailed", errorMessage(error)));
       }
     }
   ));
   const treeView = vscode.window.createTreeView("f4datadashb.dashboards", { treeDataProvider: tree });
-  context.subscriptions.push(treeView.onDidChangeVisibility(({ visible }) => {
-    if (visible) {
-      void refreshDashboardTree().catch((error: unknown) => {
-        void vscode.window.showErrorMessage(t("importFailed", errorMessage(error)));
-      });
-    }
-  }));
   const favoritesTree = new DashboardFavoritesTreeProvider(tree, language);
   const favoritesView = vscode.window.createTreeView("f4datadashb.favorites", {
     treeDataProvider: favoritesTree
@@ -571,6 +768,25 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
   const documentsView = vscode.window.createTreeView("f4datadashb.documents", {
     treeDataProvider: documentsTree
   });
+  // VS Code has no visibility event for the view container, only for each view. All three views
+  // depend on the dashboard list, so any of them becoming visible reloads it. Opening the container
+  // shows several views at once: only the first event in a short window starts a load.
+  let lastVisibilityRefreshAt = Number.NEGATIVE_INFINITY;
+  const refreshWhenShown = ({ visible }: vscode.TreeViewVisibilityChangeEvent): void => {
+    const now = Date.now();
+    if (!visible || now - lastVisibilityRefreshAt < VIEW_VISIBILITY_REFRESH_WINDOW_MS) {
+      return;
+    }
+    lastVisibilityRefreshAt = now;
+    void refreshDashboardTree({ force: true }).catch((error: unknown) => {
+      void vscode.window.showErrorMessage(t("importFailed", errorMessage(error)));
+    });
+  };
+  context.subscriptions.push(
+    treeView.onDidChangeVisibility(refreshWhenShown),
+    favoritesView.onDidChangeVisibility(refreshWhenShown),
+    documentsView.onDidChangeVisibility(refreshWhenShown)
+  );
   const initialDashboardSelection = treeView.selection?.[0];
   if (initialDashboardSelection instanceof DashboardTreeItem) {
     documentsTree.setSelectedDashboard(initialDashboardSelection.dashboard.path);

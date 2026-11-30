@@ -16,6 +16,7 @@
   "command.copyDashboardData": "Create Local Data Copy",
   "command.updateDashboardDataCopy": "Update Local Data Copy",
   "command.removeDashboardDataCopy": "Delete Local Data Copy",
+  "command.manageDashboardDataCopy": "Manage Local Data Copy…",
   "command.clearLocalCopies": "Clear Unused Local Data Copies",
   "command.releaseDashboardDatabase": "Release Dashboard Database",
   "command.addFavorite": "Add to Favorites",

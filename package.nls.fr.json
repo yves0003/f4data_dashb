@@ -16,6 +16,7 @@
   "command.copyDashboardData": "Créer une copie locale des données",
   "command.updateDashboardDataCopy": "Mettre à jour la copie locale des données",
   "command.removeDashboardDataCopy": "Supprimer la copie locale des données",
+  "command.manageDashboardDataCopy": "Gérer la copie locale des données…",
   "command.clearLocalCopies": "Vider les copies locales inutilisées",
   "command.releaseDashboardDatabase": "Libérer la base du tableau de bord",
   "command.addFavorite": "Ajouter aux favoris",

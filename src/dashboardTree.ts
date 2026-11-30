@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import {
   DashboardDocument,
   DashboardInfo,
+  InvalidDashboardTracker,
   readStoredDashboards,
   listDashboardDocuments,
   readDashboard,
@@ -92,19 +93,46 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
   private readonly itemsByPath = new Map<string, DashboardTreeItem>();
   private favoritePaths = new Set<string>();
   private refreshPromise: Promise<StoredDashboardsResult> | undefined;
+  /** Incremented by every refresh; a load whose generation is no longer current is discarded. */
+  private refreshGeneration = 0;
+  private lastResult: StoredDashboardsResult | undefined;
+  private readonly invalidTracker = new InvalidDashboardTracker();
+  private disposed = false;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
-  private loading = true;
+  /** Resolved once the first load has finished (successfully or not). */
+  private readonly firstLoad: Promise<void>;
+  private resolveFirstLoad!: () => void;
+  private hasLoaded = false;
   private refreshError: string | undefined;
   private unavailablePaths: string[] = [];
   private readonly copyStates = new Map<string, DashboardCopyState>();
 
-  constructor(private readonly state: vscode.Memento, private readonly language: string) {}
+  /**
+   * @param runWithProgress Wraps each load, e.g. to show VS Code's native progress bar on the view.
+   */
+  constructor(
+    private readonly state: vscode.Memento,
+    private readonly language: string,
+    private readonly runWithProgress: <T>(task: () => Promise<T>) => Thenable<T> = (task) => task()
+  ) {
+    this.firstLoad = new Promise((resolve) => { this.resolveFirstLoad = resolve; });
+  }
 
   getTreeItem(element: vscode.TreeItem): vscode.TreeItem {
     return element;
   }
 
-  getChildren(): vscode.TreeItem[] {
+  /**
+   * Until the first load finishes, VS Code receives a pending promise: it shows its own progress
+   * bar and does not show the welcome view. Afterwards an empty list shows the welcome view
+   * (create / import buttons) declared in package.json.
+   */
+  getChildren(): vscode.TreeItem[] | Promise<vscode.TreeItem[]> {
+    return this.hasLoaded ? this.getItems() : this.firstLoad.then(() => this.getItems());
+  }
+
+  /** Current items, synchronously (empty while the first load is still running). */
+  getItems(): vscode.TreeItem[] {
     this.itemsByPath.clear();
     const items: vscode.TreeItem[] = this.dashboards.map((dashboard) => {
       const item = new DashboardTreeItem(
@@ -117,30 +145,13 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
       this.itemsByPath.set(dashboard.path, item);
       return item;
     });
-    if (this.loading) {
-      items.push(new DashboardStatusTreeItem(
-        translate(this.language, "dashboardsLoading"),
-        "loading~spin",
-        "f4datadashb.dashboardLoading"
-      ));
-    } else if (this.refreshError) {
+    if (this.refreshError) {
       items.push(new DashboardStatusTreeItem(
         translate(this.language, "dashboardsLoadFailed", this.refreshError),
         "error",
         "f4datadashb.dashboardLoadError",
         this.refreshError,
         this.refreshCommand()
-      ));
-    } else if (this.dashboards.length === 0 && this.unavailablePaths.length === 0) {
-      items.push(new DashboardStatusTreeItem(
-        translate(this.language, "dashboardsEmpty"),
-        "info",
-        "f4datadashb.dashboardEmpty",
-        undefined,
-        {
-          command: "f4datadashb.importDashboard",
-          title: translate(this.language, "importDashboardAction")
-        }
       ));
     }
     if (this.unavailablePaths.length > 0) {
@@ -204,22 +215,28 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
     return this.dashboards.filter((dashboard) => this.favoritePaths.has(dashboard.path));
   }
 
-  async refresh(): Promise<StoredDashboardsResult> {
-    if (this.refreshPromise) {
+  /**
+   * Reloads the stored dashboards. Concurrent calls share the load in progress unless `force` is
+   * set: a forced refresh (refresh button, view shown, import, removal) always starts a new load
+   * and supersedes older ones, so one slow load can never block the list.
+   */
+  async refresh(options: { force?: boolean } = {}): Promise<StoredDashboardsResult> {
+    if (this.refreshPromise && !options.force) {
       return this.refreshPromise;
     }
     this.clearRetryTimer();
-    this.loading = true;
-    this.refreshError = undefined;
-    this.changeEmitter.fire(undefined);
-    const refreshPromise = this.loadDashboards();
+    const generation = ++this.refreshGeneration;
+    // Dashboards already shown stay visible during a reload; the progress bar signals the load.
+    const refreshPromise = Promise.resolve(this.runWithProgress(() => this.loadDashboards(generation)));
     this.refreshPromise = refreshPromise;
     try {
       return await refreshPromise;
     } catch (error) {
-      this.loading = false;
-      this.refreshError = error instanceof Error ? error.message : String(error);
-      this.changeEmitter.fire(undefined);
+      if (generation === this.refreshGeneration) {
+        this.refreshError = error instanceof Error ? error.message : String(error);
+        this.markLoaded();
+        this.changeEmitter.fire(undefined);
+      }
       throw error;
     } finally {
       if (this.refreshPromise === refreshPromise) {
@@ -228,21 +245,32 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
     }
   }
 
-  private async loadDashboards(): Promise<StoredDashboardsResult> {
+  private async loadDashboards(generation: number): Promise<StoredDashboardsResult> {
+    const isCurrent = (): boolean => generation === this.refreshGeneration;
+    const supersededResult = (fallback: StoredDashboardsResult): Promise<StoredDashboardsResult> =>
+      this.refreshPromise ?? Promise.resolve(this.lastResult ?? fallback);
+
     const storedPaths = this.state.get<string[]>("dashboards", []);
-    const result = readStoredDashboards(storedPaths);
+    const result = await readStoredDashboards(storedPaths, { invalidTracker: this.invalidTracker });
+    if (!isCurrent()) {
+      return supersededResult(result);
+    }
     await this.state.update("dashboards", result.retainedPaths);
     const storedFavorites = this.state.get<string[]>("favoriteDashboards", []);
     const dashboardPaths = new Set(result.retainedPaths);
     const nextFavorites = new Set(storedFavorites.filter((dashboardPath) => dashboardPaths.has(dashboardPath)));
-    if (nextFavorites.size !== storedFavorites.length) {
+    if (isCurrent() && nextFavorites.size !== storedFavorites.length) {
       await this.state.update("favoriteDashboards", [...nextFavorites]);
+    }
+    if (!isCurrent()) {
+      return supersededResult(result);
     }
     this.dashboards = result.dashboards;
     this.favoritePaths = nextFavorites;
     this.unavailablePaths = result.unavailablePaths;
-    this.loading = false;
     this.refreshError = undefined;
+    this.markLoaded();
+    this.lastResult = result;
     this.changeEmitter.fire(undefined);
     if (result.unavailableCount > 0) {
       this.scheduleRetry();
@@ -250,8 +278,19 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
     return result;
   }
 
+  private markLoaded(): void {
+    if (!this.hasLoaded) {
+      this.hasLoaded = true;
+      this.resolveFirstLoad();
+    }
+  }
+
   private scheduleRetry(): void {
     this.clearRetryTimer();
+    if (this.disposed) {
+      // A load that finishes after dispose must not keep retrying forever.
+      return;
+    }
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       void this.refresh().catch((error: unknown) => {
@@ -281,7 +320,7 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
       }
     }
     await this.state.update("dashboards", paths);
-    await this.refresh();
+    await this.refresh({ force: true });
     return added;
   }
 
@@ -290,7 +329,8 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
     const remaining = this.state.get<string[]>("dashboards", [])
       .filter((storedPath) => storedPath !== normalized);
     await this.state.update("dashboards", remaining);
-    await this.refresh();
+    this.invalidTracker.clear(dashboardPath);
+    await this.refresh({ force: true });
   }
 
   getDashboard(path: string): DashboardInfo | undefined {
@@ -298,6 +338,7 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
   }
 
   dispose(): void {
+    this.disposed = true;
     this.clearRetryTimer();
     this.changeEmitter.dispose();
   }

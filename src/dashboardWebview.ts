@@ -9,6 +9,7 @@ import {
   InitialData,
   isRelevantDataChange
 } from "./duckdbService";
+import { DashboardEntry, resolveDashboardEntry } from "./dashboardService";
 import { MessageKey, translate } from "./i18n";
 import {
   InsufficientCopySpaceError,
@@ -91,8 +92,12 @@ export class DashboardWebviewManager {
   ): Promise<void> {
     const vuePath = path.join(resolvedPath, "vue");
     const dataPath = path.join(resolvedPath, "data");
-    if (!fs.existsSync(path.join(vuePath, "index.html"))) {
+    const entry = resolveDashboardEntry(resolvedPath);
+    if (!entry.entryPath) {
       throw new Error(translate(this.language, "dashboardNotReady"));
+    }
+    if (entry.issue) {
+      void vscode.window.showWarningMessage(describeEntryIssue(this.language, entry));
     }
     const databaseOptions = readDuckDbRuntimeOptions();
     const previewRows = readPreviewRows();
@@ -139,7 +144,7 @@ export class DashboardWebviewManager {
     const updateHtml = (): void => {
       try {
         try {
-          panel.webview.html = this.renderHtml(panel.webview, vuePath);
+          panel.webview.html = this.renderHtml(panel.webview, resolvedPath);
         } catch (error) {
           panel.dispose();
           throw error;
@@ -451,7 +456,7 @@ export class DashboardWebviewManager {
       })
     ];
 
-    panel.webview.html = this.renderHtml(panel.webview, vuePath);
+    panel.webview.html = this.renderHtml(panel.webview, resolvedPath);
     this.context.subscriptions.push({
       dispose: () => {
         if (!disposed) {
@@ -508,20 +513,24 @@ export class DashboardWebviewManager {
     }
   }
 
-  private renderHtml(webview: vscode.Webview, vuePath: string): string {
-    const indexPath = path.join(vuePath, "index.html");
-    if (!fs.existsSync(indexPath)) {
+  private renderHtml(webview: vscode.Webview, dashboardPath: string): string {
+    const { entryPath } = resolveDashboardEntry(dashboardPath);
+    if (!entryPath) {
       throw new Error(translate(this.language, "dashboardNotReady"));
     }
-    const vueUri = vscode.Uri.file(vuePath);
+    const vueUri = vscode.Uri.file(path.join(dashboardPath, "vue"));
+    const entryDirectoryUri = vscode.Uri.file(path.dirname(entryPath));
     const nonce = getNonce();
-    let html = fs.readFileSync(indexPath, "utf8");
+    let html = fs.readFileSync(entryPath, "utf8");
     html = html.replace(/(src|href)=["']([^"']+)["']/gi, (match, attribute: string, resource: string) => {
       if (/^(?:[a-z]+:|#|\/\/)/i.test(resource)) {
         return match;
       }
-      const relativePath = decodeURIComponent(resource).replace(/^\.?\//, "").replace(/^\/+/, "");
-      const resourceUri = webview.asWebviewUri(vscode.Uri.joinPath(vueUri, relativePath));
+      // "/x" is relative to vue/; "x" and "./x" are relative to the entry file's own folder.
+      const decoded = decodeURIComponent(resource);
+      const baseUri = decoded.startsWith("/") ? vueUri : entryDirectoryUri;
+      const relativePath = decoded.replace(/^\.?\//, "").replace(/^\/+/, "");
+      const resourceUri = webview.asWebviewUri(vscode.Uri.joinPath(baseUri, relativePath));
       return `${attribute}="${resourceUri.toString()}"`;
     });
     html = html.replace(/<script(?![^>]*\bnonce=)([^>]*)>/gi, `<script nonce="${nonce}"$1>`);
@@ -665,4 +674,17 @@ function readPauseWhenHidden(): boolean {
     throw new Error("f4datadashb.pauseWhenHidden must be a boolean");
   }
   return value;
+}
+
+export function describeEntryIssue(language: string, entry: DashboardEntry): string {
+  const declared = typeof entry.declared === "string" ? entry.declared : JSON.stringify(entry.declared);
+  const key: MessageKey = entry.issue === "missing"
+    ? "htmlEntryMissing"
+    : entry.issue === "outside-vue"
+      ? "htmlEntryOutsideVue"
+      : "htmlEntryInvalid";
+  const issue = translate(language, key, declared ?? String(entry.declared));
+  return entry.entryPath
+    ? `${issue} ${translate(language, "htmlEntryFallback")}`
+    : issue;
 }

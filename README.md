@@ -11,8 +11,19 @@ dashboard/
 ├── package.json
 ├── data/
 └── vue/
-    └── index.html
+    └── index.html   (or the file named by "htmlEntry")
 ```
+
+By default the extension loads `vue/index.html`. To load another HTML file, add `htmlEntry` to the dashboard's `package.json`; the path is relative to `vue/` and may point into a subfolder:
+
+```json
+{
+  "name": "sales-dashboard",
+  "htmlEntry": "dashboard.html"
+}
+```
+
+`vue/index.html` is then optional. If `htmlEntry` is not a string, points outside `vue/`, or names a file that does not exist, the extension falls back to `vue/index.html` when it exists and shows a warning; **Diagnose Dashboard** also reports the problem and shows which HTML file is used. In the HTML file, relative `src`/`href` paths are resolved from that file's folder, and paths starting with `/` from `vue/`. Changes to `htmlEntry` apply the next time the dashboard tab is opened.
 
 Keep the `data/` directory even when using `dataSources`; it is part of the dashboard folder structure expected by the extension. When `dataSources` is configured, its contents are used instead of scanning `data/`.
 
@@ -22,7 +33,7 @@ The importer accepts a dashboard folder directly or scans only its immediate chi
 
 Open the **F4Data Dashboards** view from the Activity Bar. Use its **+** action to create a dashboard, or its import action to add an existing dashboard. You can also right-click a folder in the VS Code Explorer and choose **Initialize F4Data Dashboard in This Folder**. Select a dashboard in the view to open it; removing it from the view does not delete its files.
 
-The dashboard view shows explicit loading, empty, and loading-error states. Temporarily unavailable dashboards remain saved and are retried; use the refresh action in the view title or on the warning row to retry immediately. The **Diagnose Dashboard** command is available from the Command Palette, the view title, and each dashboard's context menu.
+While the list loads, the dashboard view shows VS Code's progress bar and keeps already loaded dashboards visible. When no dashboard has been added, it shows a welcome view with **Create** and **Add** buttons; load errors appear as a row with a retry action. The list is reloaded whenever the Dashboards, Favorites or Documents view becomes visible. Dashboard folders are read in the background with a 5-second limit per folder, so a slow network share does not block the others. Temporarily unavailable dashboards remain saved and are retried every 10 seconds; use the refresh action in the view title or on the warning row to start a new load immediately, even if a previous one is still waiting. A dashboard that looks invalid (for example, a network share whose files are not yet reachable) is removed from the list only after it is still invalid on at least 3 checks over 2 minutes. The **Diagnose Dashboard** command is available from the Command Palette, the view title, and each dashboard's context menu.
 
 The **Favorites** view shows dashboards marked with the star action beside their row. Favorites are saved in VS Code `globalState`. In the main dashboard list, favorites use a star icon and other dashboards use `screen-full`. In the Favorites view, dashboards use `screen-full`. Removing a dashboard from the imported dashboard list also removes it from Favorites.
 
@@ -100,6 +111,15 @@ Initial data is sampled into the Webview, and dashboard requests can execute Duc
 The **Create Local Data Copy** dashboard context-menu action is available when the dashboard has data files. Choose a destination folder; the extension warns before using a network location. It copies only files directly selected by the dashboard: configured `dataSources` when that property exists, otherwise files directly inside `data/`. Nested folders are not copied. The copy location is stored in the current VS Code profile and takes priority over both `dataSources` and `data/` when opening the dashboard. The folder name is derived from the dashboard name and a path-specific suffix.
 
 The dashboard tree shows whether the local copy is up to date, the source has changed, or the copy has been edited. **Update Local Data Copy** replaces the copy after confirmation if it has local edits; **Delete Local Data Copy** removes it and returns the dashboard to its configured sources. If files are missing from the copy, opening the dashboard offers to recreate it, use the dashboard data, or cancel. The copy is not written to the dashboard or its shared `package.json`.
+
+**Manage Local Data Copy…** (dashboard context menu) helps when a copy is damaged or cannot be deleted:
+
+- **Change location…** creates a new copy in another folder, switches the dashboard to it, then offers to delete the previous copy. If that deletion fails, the new copy is still used and the old folder can be opened to delete it manually.
+- **Recreate copy** copies the data again into the current folder, replacing its contents.
+- **Unlink without deleting** returns the dashboard to its original data and keeps the copy's files. It always works, even when the copy folder is locked, offline, or its stored settings are damaged; a button opens the old folder.
+- **Delete copy** is the same as **Delete Local Data Copy**. If deletion fails (for example, a file locked by another program), the extension offers to unlink the copy anyway.
+
+Renaming a dashboard no longer prevents updating or deleting its existing copy.
 
 The separate `f4datadashb.localCopy` setting is `off` by default, preserving the existing automatic-copy behavior. It applies only to dashboards using the conventional `data/` directory; dashboards with a `dataSources` property continue to use those configured paths directly.
 
