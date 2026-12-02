@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Startup and clicks on dashboards
+
+- Fix clicks on a dashboard sometimes failing with "Actual command not found, wanted to execute f4datadashb.openDashboard": VS Code discards the commands of the displayed items on every view refresh, and startup refreshed the view once per dashboard (local-copy indicators) and again on every reload and retry. The view is now refreshed only when its content changes, and copy indicators are applied in one batch.
+- Give dashboard items stable ids so selection and focus survive refreshes.
+- Load DuckDB's native library on first use instead of when the extension loads, so the views get their data provider sooner ("no data provider" at startup, especially on Windows).
+- Check local copies without freezing the extension: copy verification, snapshot verification on each opening (automatic copies), source hashing during a copy and the data-folder scan are now asynchronous; file contents are hashed as streams, once per file version (cached), and concurrent checks share the same read.
+- Opening a dashboard only checks that the copy's files are present (no hashing, no access to remote sources).
+- Copy indicators are checked in parallel; a dashboard checked for the first time shows "Local copy: checking…", and a check longer than 30 s keeps the previous indicator (or shows "check taking long") and updates it when it finishes.
+- The dashboard view shows one continuous loader from the start of the list loading until the last local-copy check has finished, including checks that continue after their time limit, instead of separate, flickering progress bars.
+
+### Restoring dashboard tabs
+
+- Reopen dashboard tabs after VS Code restarts or the window reloads (webview panel serializer and `onWebviewPanel` activation event). A tab whose dashboard is missing, invalid or whose opening is cancelled is closed.
+- Inject a small script before the dashboard's own scripts that records the dashboard path in the webview state. `acquireVsCodeApi()` can now be called more than once by the dashboard, and its own `getState`/`setState` keep working without seeing the extension's marker.
+
 ### Local data copy management
 
 - Add **Manage Local Data Copy…** to the dashboard context menu: change the copy's location, recreate it, unlink it without deleting files, or delete it.

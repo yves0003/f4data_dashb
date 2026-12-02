@@ -16,13 +16,20 @@ import {
   DashboardTreeItem,
   DashboardTreeProvider
 } from "./dashboardTree";
-import { DashboardWebviewManager, describeEntryIssue } from "./dashboardWebview";
+import {
+  DASHBOARD_WEBVIEW_TYPE,
+  DashboardWebviewManager,
+  describeEntryIssue,
+  readDashboardRestoreState
+} from "./dashboardWebview";
 import { DataFile, DataFilesOverride, DuckDbService, resolveDashboardDataFiles } from "./duckdbService";
 import { translate } from "./i18n";
 import { extendMarkdownIt } from "./markdownPlugins";
+import { ViewProgress } from "./viewProgress";
 import {
   inspectUserDataCopy,
   isNetworkPath,
+  isUserDataCopyMissing,
   isUsableUserCopyRecord,
   LocalCopyService,
   readLocalCopyOptions,
@@ -31,16 +38,24 @@ import {
 } from "./localCopyService";
 
 let activeDuckDbService: DuckDbService | undefined;
+/** A local-copy indicator check longer than this shows the previous indicator (or "taking long"). */
+const COPY_CHECK_TIMEOUT_MS = 30_000;
 /** Views shown together (opening the container) trigger a single list reload within this window. */
 const VIEW_VISIBILITY_REFRESH_WINDOW_MS = 500;
 
 export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: typeof extendMarkdownIt } {
   const language = vscode.env.language;
   const t = (key: Parameters<typeof translate>[1], ...values: string[]) => translate(language, key, ...values);
+  // One loader on the dashboard view, kept active from the start of the list loading until the
+  // last local-copy check finishes (including checks that continue after their time limit).
+  const viewProgress = new ViewProgress((done) => {
+    void vscode.window.withProgress({ location: { viewId: "f4datadashb.dashboards" } }, () => done);
+  });
+  context.subscriptions.push(viewProgress);
   const tree = new DashboardTreeProvider(
     context.globalState,
     language,
-    (task) => vscode.window.withProgress({ location: { viewId: "f4datadashb.dashboards" } }, task)
+    (task) => viewProgress.run(task)
   );
   const duckDb = new DuckDbService();
   activeDuckDbService = duckDb;
@@ -113,9 +128,9 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
         return withSessionState({ hasData: true, hasCopy: false });
       }
     }
-    let status: ReturnType<typeof inspectUserDataCopy>;
+    let status: Awaited<ReturnType<typeof inspectUserDataCopy>>;
     try {
-      status = inspectUserDataCopy(configuredCopy, files);
+      status = await inspectUserDataCopy(configuredCopy, files);
     } catch {
       return withSessionState({
         hasData: true,
@@ -140,13 +155,79 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
       tooltip: `${t(statusKey)}\n${configuredCopy.targetRoot}`
     });
   };
+  let copyIndicatorGeneration = 0;
+  /**
+   * Copy state with a time limit. A check still running when the limit is reached (large files to
+   * hash, slow network) keeps going in the background and updates the indicator when it finishes,
+   * unless a newer pass has started; meanwhile the previous indicator, or "check taking long", stays.
+   */
+  const checkCopyState = async (dashboard: DashboardInfo, generation: number): Promise<DashboardCopyState> => {
+    const check = getDashboardCopyState(dashboard).catch((): DashboardCopyState => ({
+      hasData: true,
+      hasCopy: Boolean(readUserCopies()[copyKey(dashboard.path)]),
+      label: t("localDataCopyUnavailable"),
+      tooltip: t("localDataCopyUnavailable")
+    }));
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = Symbol("timed out");
+    const timeout = new Promise<typeof timedOut>((resolve) => {
+      timer = setTimeout(() => resolve(timedOut), COPY_CHECK_TIMEOUT_MS);
+    });
+    try {
+      const result = await Promise.race([check, timeout]);
+      if (result !== timedOut) {
+        return result;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    void viewProgress.track(check).then((state) => {
+      if (generation === copyIndicatorGeneration) {
+        tree.setCopyState(dashboard.path, state);
+      }
+    });
+    const previous = tree.getCopyState(dashboard.path);
+    if (previous && previous.label !== t("localDataCopyChecking")) {
+      return previous;
+    }
+    const hasCopy = Boolean(readUserCopies()[copyKey(dashboard.path)]);
+    return hasCopy
+      ? { hasData: true, hasCopy, label: t("localDataCopyCheckSlow"), tooltip: t("localDataCopyCheckSlow") }
+      : { hasData: true, hasCopy };
+  };
   const refreshCopyIndicators = async (): Promise<void> => {
+    const generation = ++copyIndicatorGeneration;
     const items = tree.getItems().filter((item): item is DashboardTreeItem => item instanceof DashboardTreeItem);
     const sourceDirectories = new Set<string>();
+
+    // Dashboards with a copy but no indicator yet show "checking…" while their first check runs.
+    const checking = new Map<string, DashboardCopyState>();
     for (const item of items) {
-      // Copy checks read data files synchronously; yield between dashboards so the view stays responsive.
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      tree.setCopyState(item.dashboard.path, await getDashboardCopyState(item.dashboard));
+      if (readUserCopies()[copyKey(item.dashboard.path)] && !tree.getCopyState(item.dashboard.path)) {
+        checking.set(item.dashboard.path, {
+          hasData: true,
+          hasCopy: true,
+          label: t("localDataCopyChecking"),
+          tooltip: t("localDataCopyChecking")
+        });
+      }
+    }
+    if (checking.size > 0) {
+      tree.setCopyStates(checking);
+    }
+
+    // Checks run in parallel without blocking the extension host, then are applied in one batch
+    // (one view refresh). The view's loader stays active while they run.
+    const checks = Promise.all(items.map(async (item): Promise<[string, DashboardCopyState]> =>
+      [item.dashboard.path, await checkCopyState(item.dashboard, generation)]
+    ));
+    const copyStates = await viewProgress.track(checks);
+    if (generation !== copyIndicatorGeneration) {
+      return;
+    }
+    tree.setCopyStates(new Map(copyStates));
+
+    for (const item of items) {
       try {
         for (const file of resolveDashboardDataFiles(item.dashboard.path)) {
           sourceDirectories.add(path.dirname(file.path));
@@ -197,7 +278,7 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
       copyIndicatorsQueued = true;
       return;
     }
-    copyIndicatorsRun = (async () => {
+    copyIndicatorsRun = viewProgress.track((async () => {
       do {
         copyIndicatorsQueued = false;
         await refreshCopyIndicators();
@@ -206,7 +287,7 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
       void vscode.window.showErrorMessage(t("localCopyUpdateFailed", errorMessage(error)));
     }).finally(() => {
       copyIndicatorsRun = undefined;
-    });
+    }));
   };
   const refreshDashboardTree = async (options: { force?: boolean } = {}) => {
     const result = await tree.refresh(options);
@@ -231,10 +312,14 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
       }
     }
   });
-  const openDashboard = async (argument?: unknown): Promise<void> => {
+  /**
+   * Opens a dashboard, into `restoredPanel` when VS Code is restoring a tab after a reload.
+   * Returns false when it was not opened (cancelled, missing, invalid), so a restored tab can be closed.
+   */
+  const openDashboard = async (argument?: unknown, restoredPanel?: vscode.WebviewPanel): Promise<boolean> => {
       const dashboardPath = getDashboardPathArgument(argument);
       if (!dashboardPath) {
-        return;
+        return false;
       }
       documentsTree?.setSelectedDashboard(dashboardPath);
       let dashboardName = path.basename(dashboardPath);
@@ -251,14 +336,16 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
           } catch {
             sourceFiles = undefined;
           }
-          let copyStatus: ReturnType<typeof inspectUserDataCopy>;
+          // Only the presence of the copied files matters here: a quick check of the (usually
+          // local) copy, without hashing and without touching the possibly remote sources.
+          let missingCopy: boolean;
           try {
-            copyStatus = inspectUserDataCopy(configuredCopy, sourceFiles ?? []);
+            missingCopy = !isUsableUserCopyRecord(configuredCopy) || await isUserDataCopyMissing(configuredCopy);
           } catch {
             // A damaged copy record is handled like a missing copy, so the dashboard can still open.
-            copyStatus = { missingCopy: true, sourceChanged: false, copyChanged: false };
+            missingCopy = true;
           }
-          if (copyStatus.missingCopy) {
+          if (missingCopy) {
             const recreate = t("recreateLocalCopy");
             const useSource = t("useDashboardData");
             const action = await vscode.window.showWarningMessage(
@@ -269,7 +356,7 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
             if (action === recreate) {
               if (!sourceFiles?.length) {
                 void vscode.window.showErrorMessage(t("localCopyPathMissing"));
-                return;
+                return false;
               }
               try {
                 if (!isUsableUserCopyRecord(configuredCopy)) {
@@ -281,24 +368,25 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
                   configuredCopy.targetRoot
                 );
                 if (!replacement) {
-                  return;
+                  return false;
                 }
                 await saveUserCopy(current.path, replacement);
                 dataOverride = dataFilesOverride(replacement);
               } catch (copyError) {
                 void vscode.window.showErrorMessage(t("localCopyUpdateFailed", errorMessage(copyError)));
-                return;
+                return false;
               }
             } else if (action === useSource) {
               skipAutomaticCopy = true;
             } else {
-              return;
+              return false;
             }
           } else {
             dataOverride = dataFilesOverride(configuredCopy);
           }
         }
-        await webviews.open(current.path, current.displayName, dataOverride, skipAutomaticCopy);
+        await webviews.open(current.path, current.displayName, dataOverride, skipAutomaticCopy, restoredPanel);
+        return true;
       } catch (error) {
         const reason = error instanceof Error && error.message.startsWith("invalid-package:")
           ? t("invalidPackage", error.message.slice("invalid-package:".length))
@@ -306,10 +394,28 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
             ? t("invalidDashboard")
             : errorMessage(error);
         void vscode.window.showErrorMessage(t("openFailed", dashboardName, reason));
+        return false;
       }
   };
   context.subscriptions.push(
-    vscode.commands.registerCommand("f4datadashb.openDashboard", openDashboard),
+    vscode.commands.registerCommand("f4datadashb.openDashboard", async (argument?: unknown) => {
+      await openDashboard(argument);
+    }),
+    // Reopens dashboard tabs after VS Code restarts or the window reloads. The injected restore
+    // script stores each tab's dashboard path in its webview state.
+    vscode.window.registerWebviewPanelSerializer(DASHBOARD_WEBVIEW_TYPE, {
+      deserializeWebviewPanel: async (panel: vscode.WebviewPanel, state: unknown) => {
+        const dashboardPath = readDashboardRestoreState(state);
+        let opened = false;
+        try {
+          opened = dashboardPath ? await openDashboard(dashboardPath, panel) : false;
+        } finally {
+          if (!opened) {
+            panel.dispose();
+          }
+        }
+      }
+    }),
     vscode.commands.registerCommand("f4datadashb.openDashboardDocument", async (documentPath?: unknown) => {
       if (typeof documentPath !== "string" || !documentPath.trim()) {
         return;
@@ -548,7 +654,11 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
     if (confirmIfEdited) {
       let copyChanged = false;
       try {
-        copyChanged = inspectUserDataCopy(configuredCopy, files).copyChanged;
+        const status = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: t("checkingLocalCopy") },
+          () => inspectUserDataCopy(configuredCopy, files)
+        );
+        copyChanged = status.copyChanged;
       } catch {
         // A copy that cannot even be inspected is replaced without asking about local edits.
       }

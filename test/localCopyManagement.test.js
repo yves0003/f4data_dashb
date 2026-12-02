@@ -42,7 +42,8 @@ test("damaged or unsafe copy records are not usable", () => {
  * Activates the extension with mocked VS Code APIs and returns its registered commands plus the
  * state they act on. `answers` scripts the quick pick and message-box choices, in order.
  */
-function activateWithCopy(copyRecord, { answers = [], deleteError } = {}) {
+function activateWithCopy(copyRecord, { answers = [], deleteError, listDashboard = false } = {}) {
+  const copyStateUpdates = [];
   const commands = new Map();
   const shownMessages = [];
   const webviewUpdates = [];
@@ -70,12 +71,22 @@ function activateWithCopy(copyRecord, { answers = [], deleteError } = {}) {
   };
   class TreeItem {}
   class DashboardTreeProvider {
-    getChildren() { return []; }
-    getItems() { return []; }
+    copyStates = new Map();
+    getChildren() { return this.getItems(); }
+    getItems() { return listDashboard ? [item] : []; }
     refresh() { return Promise.resolve({ invalidCount: 0, unavailableCount: 0 }); }
-    setCopyState() {}
+    getCopyState(dashboardPath) { return this.copyStates.get(dashboardPath); }
+    setCopyState(dashboardPath, state) { this.setCopyStates(new Map([[dashboardPath, state]])); }
+    setCopyStates(states) {
+      copyStateUpdates.push(new Map(states));
+      for (const [dashboardPath, state] of states) {
+        this.copyStates.set(dashboardPath, state);
+      }
+    }
     dispose() {}
   }
+  const item = new TreeItem();
+  item.dashboard = { path: path.resolve("/dashboard"), displayName: "Dashboard" };
   class EmptyProvider {
     setSelectedDashboard() {}
     dispose() {}
@@ -96,6 +107,8 @@ function activateWithCopy(copyRecord, { answers = [], deleteError } = {}) {
     Uri: { file: (fsPath) => ({ fsPath }) },
     window: {
       createOutputChannel: () => ({ clear() {}, appendLine() {}, show() {}, dispose() {} }),
+      withProgress: (_options, task) => task(),
+      registerWebviewPanelSerializer: () => ({ dispose() {} }),
       createTreeView: () => ({
         onDidChangeVisibility: () => ({ dispose() {} }),
         onDidChangeSelection: () => ({ dispose() {} })
@@ -134,7 +147,9 @@ function activateWithCopy(copyRecord, { answers = [], deleteError } = {}) {
           webviewUpdates.push({ dashboardPath, override });
         }
       },
-      describeEntryIssue: () => ""
+      describeEntryIssue: () => "",
+      readDashboardRestoreState: () => undefined,
+      DASHBOARD_WEBVIEW_TYPE: "f4datadashb.dashboard"
     },
     "./duckdbService": {
       DuckDbService: class {
@@ -175,9 +190,17 @@ function activateWithCopy(copyRecord, { answers = [], deleteError } = {}) {
   } finally {
     Module._load = originalLoad;
   }
-  const item = new TreeItem();
-  item.dashboard = { path: path.resolve("/dashboard"), displayName: "Dashboard" };
-  return { commands, copies, item, shownMessages, webviewUpdates, deletedCopies, revealed, pendingAnswers };
+  return {
+    commands,
+    copies,
+    item,
+    shownMessages,
+    webviewUpdates,
+    deletedCopies,
+    revealed,
+    pendingAnswers,
+    copyStateUpdates
+  };
 }
 
 const pick = (action) => (items) => items.find((choice) => choice.action === action);
@@ -242,6 +265,25 @@ test("cancelling the unlink-anyway prompt keeps the copy configured", async () =
     await env.commands.get("f4datadashb.removeDashboardDataCopy")(env.item);
 
     assert.equal(Object.keys(env.copies).length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the copy indicator shows a checking state, then the result, in two view updates", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4data-copy-indicator-"));
+  try {
+    const targetRoot = path.join(root, "Dashboard-1234abcd");
+    fs.mkdirSync(targetRoot);
+    const env = activateWithCopy({ selectedRoot: root, targetRoot, files: [] }, { listDashboard: true });
+    for (let attempt = 0; attempt < 50 && env.copyStateUpdates.length < 2; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const dashboardPath = path.resolve("/dashboard");
+    const labels = env.copyStateUpdates.map((update) => update.get(dashboardPath)?.label);
+    assert.deepEqual(labels, ["localDataCopyChecking", "localDataCopyUpToDate"]);
+    assert.equal(env.copyStateUpdates[1].get(dashboardPath).hasCopy, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

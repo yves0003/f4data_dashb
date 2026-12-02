@@ -248,9 +248,14 @@ test("activation registers open command before the view and refreshes on first v
     hasDashboardSession() { return false; }
     dispose() {}
   }
+  const restoredPanels = [];
+  let serializer;
   class DashboardWebviewManager {
-    async open(dashboardPath) {
+    async open(dashboardPath, _title, _override, _skip, restoredPanel) {
       openedDashboards.push(dashboardPath);
+      if (restoredPanel) {
+        restoredPanels.push(restoredPanel);
+      }
     }
   }
   class LocalCopyService {
@@ -275,6 +280,12 @@ test("activation registers open command before the view and refreshes on first v
     Uri: { file: (fsPath) => ({ fsPath }) },
     window: {
       createOutputChannel: () => ({ clear() {}, appendLine() {}, show() {}, dispose() {} }),
+      withProgress: (_options, task) => task(),
+      registerWebviewPanelSerializer: (viewType, value) => {
+        order.push(`serializer:${viewType}`);
+        serializer = value;
+        return { dispose() {} };
+      },
       createTreeView: (id) => {
         order.push(`view:${id}`);
         return {
@@ -306,7 +317,12 @@ test("activation registers open command before the view and refreshes on first v
       DashboardDocumentsTreeProvider: DocumentsProvider,
       DashboardTreeItem: TreeItem
     },
-    "./dashboardWebview": { DashboardWebviewManager },
+    "./dashboardWebview": {
+      DASHBOARD_WEBVIEW_TYPE: "f4datadashb.dashboard",
+      DashboardWebviewManager,
+      describeEntryIssue: () => "",
+      readDashboardRestoreState: (state) => state?.dashboardPath
+    },
     "./duckdbService": { DuckDbService },
     "./i18n": { translate: (_language, key) => key },
     "./localCopyService": {
@@ -368,6 +384,17 @@ test("activation registers open command before the view and refreshes on first v
     await registeredCommands.get("f4datadashb.openDashboard")("/dashboard");
     assert.deepEqual(openedDashboards, ["/dashboard"]);
     assert.deepEqual(documentDashboardSelections, ["/dashboard", "/dashboard"]);
+
+    // Restoring tabs after a reload: a known dashboard reuses the restored tab, anything else closes it.
+    assert.ok(order.includes("serializer:f4datadashb.dashboard"));
+    const restoredPanel = { disposed: false, dispose() { this.disposed = true; } };
+    await serializer.deserializeWebviewPanel(restoredPanel, { dashboardPath: "/dashboard" });
+    assert.deepEqual(restoredPanels, [restoredPanel]);
+    assert.equal(restoredPanel.disposed, false);
+    const unknownPanel = { disposed: false, dispose() { this.disposed = true; } };
+    await serializer.deserializeWebviewPanel(unknownPanel, undefined);
+    assert.equal(unknownPanel.disposed, true);
+
     await registeredCommands.get("f4datadashb.openDashboardDocument")("/documents/readme.MD");
     await registeredCommands.get("f4datadashb.openDashboardDocument")("/documents/report.xlsx");
     assert.deepEqual(executedCommands, [[

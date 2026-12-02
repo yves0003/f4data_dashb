@@ -8,6 +8,7 @@ const {
   getLocalCacheRoot,
   inspectUserDataCopy,
   isNetworkPath,
+  isUserDataCopyMissing,
   isNetworkPathByMountTable,
   LocalCopyService,
   parseMountTable,
@@ -208,7 +209,7 @@ test("creates directly selected user copies and detects source and local-copy ed
     assert.equal(copy.files.length, 1);
     assert.ok(fs.existsSync(copy.files[0].copyPath));
     assert.equal(fs.existsSync(path.join(targetRoot, "sources", "sales-1", "nested", "ignored.csv")), false);
-    assert.deepEqual(inspectUserDataCopy(copy, files), {
+    assert.deepEqual(await inspectUserDataCopy(copy, files), {
       sourceChanged: false,
       copyChanged: false,
       missingCopy: false
@@ -216,14 +217,16 @@ test("creates directly selected user copies and detects source and local-copy ed
 
     fs.writeFileSync(sourcePath, "id,amount\n1,99\n");
     fs.writeFileSync(copy.files[0].copyPath, "id,amount\n1,17\n");
-    assert.deepEqual(inspectUserDataCopy(copy, files), {
+    assert.deepEqual(await inspectUserDataCopy(copy, files), {
       sourceChanged: true,
       copyChanged: true,
       missingCopy: false
     });
 
+    assert.equal(await isUserDataCopyMissing(copy), false);
     fs.rmSync(copy.files[0].copyPath);
-    assert.equal(inspectUserDataCopy(copy, files).missingCopy, true);
+    assert.equal((await inspectUserDataCopy(copy, files)).missingCopy, true);
+    assert.equal(await isUserDataCopyMissing(copy), true);
     assert.equal(sanitizeDirectoryName("Ventes / 2026?"), "Ventes-2026-");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -281,6 +284,55 @@ test("queries a local DuckDB copy with its configured source alias", async () =>
     assert.deepEqual(query.rows, [{ customer_id: 42 }]);
   } finally {
     instance?.closeSync();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("copy checks hash each file version once and share concurrent hashing", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4data-copy-hash-"));
+  const originalCreateReadStream = fs.createReadStream;
+  const reads = [];
+  try {
+    const sourceRoot = path.join(root, "shared");
+    const selectedRoot = path.join(root, "local");
+    const dashboardPath = path.join(root, "dashboard");
+    fs.mkdirSync(sourceRoot, { recursive: true });
+    fs.mkdirSync(selectedRoot);
+    fs.mkdirSync(dashboardPath);
+    const sourcePath = path.join(sourceRoot, "sales.csv");
+    fs.writeFileSync(sourcePath, "id,amount\n1,42\n");
+    fs.writeFileSync(path.join(dashboardPath, "package.json"), JSON.stringify({
+      dataSources: [{ name: "sales", type: "csv", path: "../shared" }]
+    }));
+    const files = resolveDashboardDataFiles(dashboardPath);
+    const copy = await new LocalCopyService().createUserCopy(
+      files,
+      selectedRoot,
+      path.join(selectedRoot, "Sales-a1b2c3d4"),
+      { report() {} },
+      createToken()
+    );
+    // Rewriting the same content changes the file's dates (signature) but not its hash.
+    fs.writeFileSync(copy.files[0].copyPath, "id,amount\n1,42\n");
+    const later = new Date(Date.now() + 5_000);
+    fs.utimesSync(copy.files[0].copyPath, later, later);
+
+    fs.createReadStream = function (...args) {
+      reads.push(String(args[0]));
+      return originalCreateReadStream.apply(this, args);
+    };
+    const [first, second] = await Promise.all([
+      inspectUserDataCopy(copy, files),
+      inspectUserDataCopy(copy, files)
+    ]);
+    const third = await inspectUserDataCopy(copy, files);
+
+    for (const status of [first, second, third]) {
+      assert.deepEqual(status, { sourceChanged: false, copyChanged: false, missingCopy: false });
+    }
+    assert.deepEqual(reads, [copy.files[0].copyPath], "hashed once, shared by concurrent checks, then cached");
+  } finally {
+    fs.createReadStream = originalCreateReadStream;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

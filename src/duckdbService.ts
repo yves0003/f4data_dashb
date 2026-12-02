@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { DuckDBInstance } from "@duckdb/node-api";
+import type { DuckDBInstance } from "@duckdb/node-api";
+import { createInMemoryDuckDb } from "./duckdbLoader";
 
 export interface DataFile {
   name: string;
@@ -497,7 +498,7 @@ export class DuckDbService {
         sessionOptions
       );
     }
-    const instance = await DuckDBInstance.create(":memory:");
+    const instance = await createInMemoryDuckDb();
     let connection: Awaited<ReturnType<DuckDBInstance["connect"]>> | undefined;
     try {
       connection = await instance.connect();
@@ -573,7 +574,7 @@ export class DuckDbService {
     fingerprint: string,
     files: DataFile[]
   ): Promise<DatabaseSession> {
-    const instance = await DuckDBInstance.create(":memory:");
+    const instance = await createInMemoryDuckDb();
     let connection: DuckDbConnection | undefined;
     try {
       connection = await instance.connect();

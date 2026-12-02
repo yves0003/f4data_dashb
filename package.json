@@ -20,6 +20,7 @@
     "onView:f4datadashb.dashboards",
     "onView:f4datadashb.favorites",
     "onView:f4datadashb.documents",
+    "onWebviewPanel:f4datadashb.dashboard",
     "onCommand:f4datadashb.importDashboard",
     "onCommand:f4datadashb.createDashboard",
     "onCommand:f4datadashb.generateDashboardInFolder",

@@ -33,6 +33,8 @@ export class DashboardTreeItem extends vscode.TreeItem {
     copyState?: DashboardCopyState
   ) {
     super(dashboard.displayName, vscode.TreeItemCollapsibleState.None);
+    // A stable id lets VS Code keep selection and focus on the same dashboard across refreshes.
+    this.id = `${fromFavorites ? "favorite" : "dashboard"}:${dashboard.path}`;
     this.description = [dashboard.description, copyState?.label].filter(Boolean).join(" · ");
     this.tooltip = [
       dashboard.displayName,
@@ -106,6 +108,8 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
   private refreshError: string | undefined;
   private unavailablePaths: string[] = [];
   private readonly copyStates = new Map<string, DashboardCopyState>();
+  /** Snapshot of the displayed content at the last refresh event; see notifyIfChanged. */
+  private renderedKey: string | undefined;
 
   /**
    * @param runWithProgress Wraps each load, e.g. to show VS Code's native progress bar on the view.
@@ -167,11 +171,42 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
   }
 
   setCopyState(dashboardPath: string, state: DashboardCopyState | undefined): void {
-    if (state) {
-      this.copyStates.set(dashboardPath, state);
-    } else {
-      this.copyStates.delete(dashboardPath);
+    this.setCopyStates(new Map([[dashboardPath, state]]));
+  }
+
+  /** Applies several copy indicators at once, refreshing the view a single time if any changed. */
+  setCopyStates(states: ReadonlyMap<string, DashboardCopyState | undefined>): void {
+    for (const [dashboardPath, state] of states) {
+      if (state) {
+        this.copyStates.set(dashboardPath, state);
+      } else {
+        this.copyStates.delete(dashboardPath);
+      }
     }
+    this.notifyIfChanged();
+  }
+
+  /**
+   * Refreshes the views only when what they display has changed.
+   *
+   * Every refresh makes VS Code discard the commands of the items currently shown: a click on an
+   * item rendered just before a refresh then fails with "Actual command not found, wanted to
+   * execute f4datadashb.openDashboard". Startup used to refresh the tree once per dashboard (copy
+   * indicators) plus on every reload and retry, so such clicks were frequent.
+   */
+  private notifyIfChanged(): void {
+    const key = JSON.stringify([
+      this.hasLoaded,
+      this.dashboards.map((dashboard) => [dashboard.path, dashboard.displayName, dashboard.description]),
+      [...this.favoritePaths].sort(),
+      this.unavailablePaths,
+      this.refreshError,
+      [...this.copyStates.entries()].sort(([left], [right]) => left.localeCompare(right))
+    ]);
+    if (key === this.renderedKey) {
+      return;
+    }
+    this.renderedKey = key;
     this.changeEmitter.fire(undefined);
   }
 
@@ -200,7 +235,7 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
       this.favoritePaths.add(dashboardPath);
     }
     await this.state.update("favoriteDashboards", [...this.favoritePaths]);
-    this.changeEmitter.fire(undefined);
+    this.notifyIfChanged();
   }
 
   async removeFavorite(dashboardPath: string): Promise<void> {
@@ -208,7 +243,7 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
       return;
     }
     await this.state.update("favoriteDashboards", [...this.favoritePaths]);
-    this.changeEmitter.fire(undefined);
+    this.notifyIfChanged();
   }
 
   getFavorites(): DashboardInfo[] {
@@ -235,7 +270,7 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
       if (generation === this.refreshGeneration) {
         this.refreshError = error instanceof Error ? error.message : String(error);
         this.markLoaded();
-        this.changeEmitter.fire(undefined);
+        this.notifyIfChanged();
       }
       throw error;
     } finally {
@@ -271,7 +306,7 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<vscode.Tre
     this.refreshError = undefined;
     this.markLoaded();
     this.lastResult = result;
-    this.changeEmitter.fire(undefined);
+    this.notifyIfChanged();
     if (result.unavailableCount > 0) {
       this.scheduleRetry();
     }

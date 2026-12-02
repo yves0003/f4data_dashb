@@ -226,3 +226,61 @@ test("a load that finishes after dispose does not schedule more retries", () =>
       hung.restore();
     }
   }));
+
+test("the tree is refreshed only when what it shows changes", () =>
+  withTempRoot("f4data-refresh-events-", async (root) => {
+    const { DashboardTreeProvider } = loadTreeModule();
+    const dashboardPath = createDashboard(root, "sales");
+    const otherPath = createDashboard(root, "stock");
+    const state = memento({ dashboards: [dashboardPath, otherPath], favoriteDashboards: [] });
+    const provider = new DashboardTreeProvider(state, "en");
+    let events = 0;
+    provider.onDidChangeTreeData(() => { events++; });
+    try {
+      await provider.refresh();
+      assert.equal(events, 1, "first load");
+
+      await provider.refresh({ force: true });
+      await provider.refresh({ force: true });
+      assert.equal(events, 1, "reloading an unchanged list does not refresh the view");
+
+      provider.setCopyStates(new Map([
+        [dashboardPath, { hasData: true, hasCopy: false }],
+        [otherPath, { hasData: true, hasCopy: true, label: "up to date" }]
+      ]));
+      assert.equal(events, 2, "all copy indicators are applied with a single refresh");
+
+      provider.setCopyStates(new Map([
+        [dashboardPath, { hasData: true, hasCopy: false }],
+        [otherPath, { hasData: true, hasCopy: true, label: "up to date" }]
+      ]));
+      assert.equal(events, 2, "identical indicators do not refresh the view");
+
+      await provider.toggleFavorite(dashboardPath);
+      assert.equal(events, 3);
+    } finally {
+      provider.dispose();
+    }
+  }));
+
+test("dashboard items have stable ids, distinct between the main and favorites views", () => {
+  const { DashboardTreeItem } = loadTreeModule();
+  const dashboard = { path: "/dashboards/sales", displayName: "Sales", description: "" };
+
+  assert.equal(new DashboardTreeItem(dashboard, "en", false).id, "dashboard:/dashboards/sales");
+  assert.equal(new DashboardTreeItem(dashboard, "en", true, true).id, "favorite:/dashboards/sales");
+});
+
+test("loading the extension modules does not load DuckDB's native library", () => {
+  for (const key of Object.keys(require.cache)) {
+    if (key.includes(`${path.sep}@duckdb${path.sep}`)) {
+      delete require.cache[key];
+    }
+  }
+  require("../out/duckdbService");
+  require("../out/localCopyService");
+  assert.equal(
+    Object.keys(require.cache).some((key) => key.includes(`${path.sep}@duckdb${path.sep}`)),
+    false
+  );
+});

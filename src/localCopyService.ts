@@ -7,7 +7,8 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type * as vscode from "vscode";
-import { DuckDBInstance } from "@duckdb/node-api";
+import type { DuckDBInstance } from "@duckdb/node-api";
+import { createInMemoryDuckDb } from "./duckdbLoader";
 import type { DataFile } from "./duckdbService";
 
 const execFile = promisify(execFileCallback);
@@ -77,7 +78,11 @@ export function isUsableUserCopyRecord(copy: unknown): copy is UserDataCopy {
     && !path.basename(targetRoot).includes(".partial-");
 }
 
-const userCopyHashCache = new WeakMap<UserDataCopy, Map<string, { signature: string; hash: string }>>();
+/** Content hashes already computed, by file path, valid while the file's signature is unchanged. */
+const fileHashCache = new Map<string, { signature: string; hash: string }>();
+const FILE_HASH_CACHE_LIMIT = 1_000;
+/** Hashes being computed, so concurrent checks of the same file version read it only once. */
+const pendingFileHashes = new Map<string, Promise<string>>();
 
 export function readLocalCopyOptions(
   configuration: Pick<vscode.WorkspaceConfiguration, "get">
@@ -162,7 +167,7 @@ export class LocalCopyService {
       return undefined;
     }
 
-    const files = scanFiles(sourceRoot);
+    const files = await scanFiles(sourceRoot);
     if (files.length === 0) {
       return undefined;
     }
@@ -192,7 +197,7 @@ export class LocalCopyService {
     let versionRoot = path.join(dashboardCacheRoot, fingerprint);
     let cachedManifestPath = path.join(versionRoot, MANIFEST_FILE);
 
-    if (isReusableCopy(cachedManifestPath, fingerprint, sourceRoot, copyableFiles)) {
+    if (await isReusableCopy(cachedManifestPath, fingerprint, sourceRoot, copyableFiles)) {
       return this.createLease(versionRoot, path.join(versionRoot, "data"), options.keep);
     }
     if (fs.existsSync(versionRoot)) {
@@ -281,7 +286,7 @@ export class LocalCopyService {
       if (token.isCancellationRequested) {
         return undefined;
       }
-      const currentFiles = scanFiles(sourceRoot);
+      const currentFiles = await scanFiles(sourceRoot);
       if (getSourceFingerprint(currentFiles) !== fingerprint) {
         throw new Error("The data source changed while its local copy was being prepared");
       }
@@ -301,7 +306,7 @@ export class LocalCopyService {
         const code = isRecord(error) ? error.code : undefined;
         if (
           (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM") &&
-          isReusableCopy(cachedManifestPath, fingerprint, sourceRoot, copyableFiles)
+          await isReusableCopy(cachedManifestPath, fingerprint, sourceRoot, copyableFiles)
         ) {
           return this.createLease(versionRoot, path.join(versionRoot, "data"), options.keep);
         }
@@ -362,7 +367,7 @@ export class LocalCopyService {
           return undefined;
         }
         const source = captureSourceFile(file.path, userCopyRelativePath(file, index));
-        const sourceHash = hashFileSync(file.path);
+        const sourceHash = await hashFile(file.path);
         const destination = path.join(stageRoot, source.relativePath);
         fs.mkdirSync(path.dirname(destination), { recursive: true });
         const extension = path.extname(file.path).toLowerCase();
@@ -584,10 +589,15 @@ export class LocalCopyService {
   }
 }
 
-export function inspectUserDataCopy(
+/**
+ * Compares a user copy with its sources and with what was copied. Reads are asynchronous and file
+ * contents are only hashed when a file's size or dates changed, so a large or remote file never
+ * freezes the extension host (it used to be hashed synchronously, blocking clicks and the views).
+ */
+export async function inspectUserDataCopy(
   copy: UserDataCopy,
   currentFiles: readonly DataFile[]
-): UserDataCopyStatus {
+): Promise<UserDataCopyStatus> {
   const expectedFiles = new Map(copy.files.map((file) => [path.resolve(file.source.path), file]));
   const currentPaths = new Set(currentFiles.map((file) => path.resolve(file.path)));
   let sourceChanged = currentFiles.length !== copy.files.length;
@@ -602,7 +612,7 @@ export function inspectUserDataCopy(
       continue;
     }
     try {
-      const sourceStat = fs.statSync(sourcePath);
+      const sourceStat = await fs.promises.stat(sourcePath);
       if (!sourceStat.isFile()) {
         sourceChanged = true;
       } else if (
@@ -611,7 +621,7 @@ export function inspectUserDataCopy(
         currentFile.alias !== copied.source.alias ||
         (
           fileSignature(sourceStat) !== copied.sourceSignature &&
-          getCachedUserCopyHash(copy, sourcePath, fileSignature(sourceStat)) !== copied.sourceHash
+          await cachedFileHash(sourcePath, fileSignature(sourceStat)) !== copied.sourceHash
         )
       ) {
         sourceChanged = true;
@@ -626,12 +636,12 @@ export function inspectUserDataCopy(
       sourceChanged = true;
     }
     try {
-      const copyStat = fs.statSync(copied.copyPath);
+      const copyStat = await fs.promises.stat(copied.copyPath);
       if (!copyStat.isFile()) {
         missingCopy = true;
       } else if (
         fileSignature(copyStat) !== copied.copySignature &&
-        getCachedUserCopyHash(copy, copied.copyPath, fileSignature(copyStat)) !== copied.copyHash
+        await cachedFileHash(copied.copyPath, fileSignature(copyStat)) !== copied.copyHash
       ) {
         copyChanged = true;
       }
@@ -642,19 +652,47 @@ export function inspectUserDataCopy(
   return { sourceChanged, copyChanged, missingCopy };
 }
 
-function getCachedUserCopyHash(copy: UserDataCopy, filePath: string, signature: string): string {
-  let hashes = userCopyHashCache.get(copy);
-  if (!hashes) {
-    hashes = new Map();
-    userCopyHashCache.set(copy, hashes);
-  }
-  const cached = hashes.get(filePath);
+/**
+ * Quick check used when opening a dashboard: true when a copied file is missing. It only looks at
+ * the copy (usually local), never hashes, and never touches the possibly remote sources.
+ */
+export async function isUserDataCopyMissing(copy: UserDataCopy): Promise<boolean> {
+  const stats = await Promise.all(copy.files.map((copied) =>
+    fs.promises.stat(copied.copyPath).then((stat) => stat.isFile(), () => false)
+  ));
+  return stats.some((isFile) => !isFile);
+}
+
+function cachedFileHash(filePath: string, signature: string): Promise<string> {
+  const cached = fileHashCache.get(filePath);
   if (cached?.signature === signature) {
-    return cached.hash;
+    return Promise.resolve(cached.hash);
   }
-  const hash = hashFileSync(filePath);
-  hashes.set(filePath, { signature, hash });
-  return hash;
+  const key = `${filePath}\0${signature}`;
+  let pending = pendingFileHashes.get(key);
+  if (!pending) {
+    pending = hashFile(filePath).then((hash) => {
+      fileHashCache.delete(filePath);
+      fileHashCache.set(filePath, { signature, hash });
+      if (fileHashCache.size > FILE_HASH_CACHE_LIMIT) {
+        fileHashCache.delete(fileHashCache.keys().next().value as string);
+      }
+      return hash;
+    }).finally(() => {
+      pendingFileHashes.delete(key);
+    });
+    pendingFileHashes.set(key, pending);
+  }
+  return pending;
+}
+
+/** SHA-256 of a file, read as a stream so the extension host stays responsive. */
+async function hashFile(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 })) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest("hex");
 }
 
 export function sanitizeDirectoryName(value: string): string {
@@ -812,15 +850,16 @@ function parseMacMountOutput(contents: string): Array<{ mountPoint: string; type
   });
 }
 
-function scanFiles(root: string): SourceFile[] {
+/** Lists the data folder asynchronously: it is often on a network share. */
+async function scanFiles(root: string): Promise<SourceFile[]> {
   const files: SourceFile[] = [];
-  const visit = (directory: string): void => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+  const visit = async (directory: string): Promise<void> => {
+    for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
       const fullPath = path.join(directory, entry.name);
       if (entry.isDirectory()) {
-        visit(fullPath);
+        await visit(fullPath);
       } else if (entry.isFile()) {
-        const stat = fs.statSync(fullPath);
+        const stat = await fs.promises.stat(fullPath);
         files.push({
           path: fullPath,
           relativePath: path.relative(root, fullPath),
@@ -834,7 +873,7 @@ function scanFiles(root: string): SourceFile[] {
       }
     }
   };
-  visit(root);
+  await visit(root);
   return files.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
 }
 
@@ -892,46 +931,36 @@ function sameSourceVersion(stat: fs.Stats, file: SourceFile): boolean {
     stat.ino === file.ino;
 }
 
-function isReusableCopy(
+/**
+ * True when an automatic snapshot is complete and intact. Its files are hashed asynchronously, and
+ * only once per file version thanks to the hash cache: this used to rehash every snapshot file
+ * synchronously on each dashboard opening, freezing the extension for large snapshots.
+ */
+async function isReusableCopy(
   manifestPath: string,
   fingerprint: string,
   sourceRoot: string,
   files: SourceFile[]
-): boolean {
+): Promise<boolean> {
   const manifest = readCopyManifest(manifestPath);
   if (!manifest || manifest.fingerprint !== fingerprint || manifest.sourceRoot !== sourceRoot) {
     return false;
   }
-  return files.every((file) => {
+  for (const file of files) {
     const destination = path.join(path.dirname(manifestPath), "data", file.relativePath);
     try {
-      const stat = fs.statSync(destination);
+      const stat = await fs.promises.stat(destination);
       const expectedHash = manifest.files[file.relativePath];
-      return stat.isFile()
-        && typeof expectedHash === "string"
-        && hashFileSync(destination) === expectedHash;
+      if (!stat.isFile()
+        || typeof expectedHash !== "string"
+        || await cachedFileHash(destination, fileSignature(stat)) !== expectedHash) {
+        return false;
+      }
     } catch {
       return false;
     }
-  });
-}
-
-function hashFileSync(filePath: string): string {
-  const hash = createHash("sha256");
-  const descriptor = fs.openSync(filePath, "r");
-  const buffer = Buffer.allocUnsafe(1024 * 1024);
-  try {
-    let bytesRead: number;
-    do {
-      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
-      if (bytesRead > 0) {
-        hash.update(buffer.subarray(0, bytesRead));
-      }
-    } while (bytesRead > 0);
-  } finally {
-    fs.closeSync(descriptor);
   }
-  return hash.digest("hex");
+  return true;
 }
 
 async function copyFileAndHash(
@@ -983,7 +1012,7 @@ async function snapshotDuckDb(
     throw new Error("Local copy cancelled");
   }
   const partialPath = `${destination}.partial`;
-  const instance = await DuckDBInstance.create(":memory:");
+  const instance = await createInMemoryDuckDb();
   let connection: Awaited<ReturnType<DuckDBInstance["connect"]>> | undefined;
   let interruptOnCancel: (() => void) | undefined;
   try {

@@ -18,6 +18,50 @@ import {
   readLocalCopyOptions
 } from "./localCopyService";
 
+export const DASHBOARD_WEBVIEW_TYPE = "f4datadashb.dashboard";
+
+/** Key under which the injected script stores which dashboard a tab shows, for restoring it. */
+const RESTORE_STATE_KEY = "__f4datadashbRestore";
+
+/** Returns the dashboard path saved in a tab's webview state, if any. */
+export function readDashboardRestoreState(state: unknown): string | undefined {
+  if (typeof state !== "object" || state === null || !(RESTORE_STATE_KEY in state)) {
+    return undefined;
+  }
+  const marker = (state as Record<string, unknown>)[RESTORE_STATE_KEY];
+  const dashboardPath = typeof marker === "object" && marker !== null
+    ? (marker as Record<string, unknown>).dashboardPath
+    : undefined;
+  return typeof dashboardPath === "string" && dashboardPath ? dashboardPath : undefined;
+}
+
+/**
+ * Script injected before the dashboard's own scripts. acquireVsCodeApi() may be called only once
+ * per page, so it calls it, records the dashboard path in the webview state (which VS Code hands
+ * back when restoring the tab), and gives the dashboard the same API object on every call. The
+ * dashboard's own getState/setState keep working and never see the extension's marker.
+ */
+export function restoreBootstrapScript(dashboardPath: string): string {
+  const marker = JSON.stringify({ dashboardPath }).replace(/</g, "\\u003c");
+  return `(() => {
+  const acquire = window.acquireVsCodeApi;
+  if (typeof acquire !== "function") { return; }
+  const api = acquire();
+  const key = ${JSON.stringify(RESTORE_STATE_KEY)};
+  const marker = ${marker};
+  const saved = api.getState();
+  let userState = saved && typeof saved === "object" && key in saved ? saved.user : saved;
+  const save = () => api.setState({ [key]: marker, user: userState });
+  save();
+  const wrapped = Object.freeze({
+    postMessage: (message) => api.postMessage(message),
+    getState: () => userState,
+    setState: (state) => { userState = state; save(); return state; }
+  });
+  window.acquireVsCodeApi = () => wrapped;
+})();`;
+}
+
 export class DashboardWebviewManager {
   private readonly panels = new Map<string, vscode.WebviewPanel>();
   private readonly openingPanels = new Map<string, Promise<void>>();
@@ -33,14 +77,22 @@ export class DashboardWebviewManager {
     private readonly localCopies: LocalCopyService
   ) {}
 
+  /**
+   * Opens (or reveals) the dashboard's tab. `restoredPanel` is a tab VS Code recreated after a
+   * reload: it is reused instead of creating a new one, and disposed if the dashboard is already open.
+   */
   async open(
     dashboardPath: string,
     title: string,
     dataFilesOverride?: DataFilesOverride,
-    skipAutomaticCopy = false
+    skipAutomaticCopy = false,
+    restoredPanel?: vscode.WebviewPanel
   ): Promise<void> {
     const resolvedPath = path.resolve(dashboardPath);
     const existingPanel = this.panels.get(resolvedPath);
+    if ((existingPanel || this.openingPanels.has(resolvedPath)) && restoredPanel) {
+      restoredPanel.dispose();
+    }
     if (existingPanel) {
       if (dataFilesOverride || skipAutomaticCopy) {
         await this.dataOverrideUpdaters.get(resolvedPath)?.(dataFilesOverride);
@@ -58,7 +110,7 @@ export class DashboardWebviewManager {
       return;
     }
 
-    const opening = this.createPanel(resolvedPath, title, dataFilesOverride, skipAutomaticCopy);
+    const opening = this.createPanel(resolvedPath, title, dataFilesOverride, skipAutomaticCopy, restoredPanel);
     this.openingPanels.set(resolvedPath, opening);
     try {
       await opening;
@@ -88,7 +140,8 @@ export class DashboardWebviewManager {
     resolvedPath: string,
     title: string,
     initialDataFilesOverride?: DataFilesOverride,
-    skipAutomaticCopy = false
+    skipAutomaticCopy = false,
+    restoredPanel?: vscode.WebviewPanel
   ): Promise<void> {
     const vuePath = path.join(resolvedPath, "vue");
     const dataPath = path.join(resolvedPath, "data");
@@ -113,15 +166,22 @@ export class DashboardWebviewManager {
       : undefined;
     let panel: vscode.WebviewPanel;
     try {
-      panel = vscode.window.createWebviewPanel(
-        "f4datadashb.dashboard",
-        title,
-        vscode.ViewColumn.One,
-        {
-          enableScripts: true,
-          localResourceRoots: [vscode.Uri.file(vuePath), vscode.Uri.file(dataPath)]
-        }
-      );
+      const webviewOptions: vscode.WebviewOptions = {
+        enableScripts: true,
+        localResourceRoots: [vscode.Uri.file(vuePath), vscode.Uri.file(dataPath)]
+      };
+      if (restoredPanel) {
+        panel = restoredPanel;
+        panel.webview.options = webviewOptions;
+        panel.title = title;
+      } else {
+        panel = vscode.window.createWebviewPanel(
+          DASHBOARD_WEBVIEW_TYPE,
+          title,
+          vscode.ViewColumn.One,
+          webviewOptions
+        );
+      }
       panel.iconPath = vscode.Uri.joinPath(this.context.extensionUri, "media", "icon.png");
     } catch (error) {
       await databaseLease?.dispose();
@@ -534,6 +594,7 @@ export class DashboardWebviewManager {
       return `${attribute}="${resourceUri.toString()}"`;
     });
     html = html.replace(/<script(?![^>]*\bnonce=)([^>]*)>/gi, `<script nonce="${nonce}"$1>`);
+    const restoreScript = `<script nonce="${nonce}">${restoreBootstrapScript(dashboardPath)}</script>`;
 
     const csp = [
       "default-src 'none'",
@@ -544,9 +605,10 @@ export class DashboardWebviewManager {
       `connect-src ${webview.cspSource} https:`
     ].join("; ");
     const cspElement = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+    // The restore script must run before any dashboard script, so it goes first in <head>.
     return /<head[^>]*>/i.test(html)
-      ? html.replace(/<head[^>]*>/i, (head) => `${head}\n${cspElement}`)
-      : `${cspElement}${html}`;
+      ? html.replace(/<head[^>]*>/i, (head) => `${head}\n${cspElement}\n${restoreScript}`)
+      : `${cspElement}${restoreScript}${html}`;
   }
 
   private async sendError(webview: vscode.Webview, error: unknown): Promise<void> {
