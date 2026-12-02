@@ -2,7 +2,7 @@
   "name": "f4datadashb",
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "publisher": "yves0003",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -330,7 +330,7 @@
     "watch": "tsc -watch -p ./",
     "check": "tsc --noEmit -p ./",
     "test": "npm run compile && node --test",
-    "package:extension": "node -e \"require('node:fs').mkdirSync('packages', { recursive: true })\" && vsce package --out packages/f4datadashb-0.0.4.vsix",
+    "package:extension": "node -e \"require('node:fs').mkdirSync('packages', { recursive: true })\" && vsce package --out packages/",
     "package:win32-x64": "npm ci --os=win32 --cpu=x64 && vsce package --target win32-x64 --out packages/ ; npm ci"
   },
   "dependencies": {

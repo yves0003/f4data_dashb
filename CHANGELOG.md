@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.5 - 2026-12-02
 
 ### Startup and clicks on dashboards
 
@@ -43,6 +43,8 @@
 - Add an optional `htmlEntry` manifest property naming the HTML file to load, relative to `vue/` (default `index.html`).
 - Fall back to `vue/index.html` with a warning when `htmlEntry` is invalid, outside `vue/`, or missing; report the entry and any problem in **Diagnose Dashboard**.
 - Resolve relative `src`/`href` paths from the entry file's own folder.
+
+## 0.0.4
 
 ### Dashboard list activation
 
